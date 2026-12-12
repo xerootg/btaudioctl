@@ -2,7 +2,7 @@
 //! allowlist and which codec plugins are installed.
 //!
 //! The important, non-obvious fact: `bluez5.codecs` filters *every* codec,
-//! including the HFP/HSP call codecs (`cvsd`, `msbc`, `lc3_swb`). A list that
+//! including the HFP/HSP call codecs (`cvsd`, `msbc`, `lc3_swb`, `lc3_a127`). A list that
 //! only names A2DP codecs silently removes the headset profile, and with it
 //! the microphone. SBC, CVSD and LC3 are mandatory and always enabled.
 
@@ -11,7 +11,10 @@ use regex::Regex;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 
-pub const HFP_CODECS: &[&str] = &["cvsd", "msbc", "lc3_swb"];
+/// `lc3_a127` is LC3 at 24 kHz under HFP codec id 127, what AirPods (Pro 2 and
+/// later) negotiate; without it in the allowlist PipeWire picks it and then fails
+/// to create the transport ("failed to get HFP codec 127"), so there is no mic.
+pub const HFP_CODECS: &[&str] = &["cvsd", "msbc", "lc3_swb", "lc3_a127"];
 /// Codecs PipeWire enables regardless of `bluez5.codecs`.
 pub const MANDATORY_CODECS: &[&str] = &["sbc", "cvsd", "lc3"];
 
@@ -348,6 +351,7 @@ pub fn plugin_codecs(stem: &str) -> &'static [&'static str] {
         "hfp-cvsd" => &["cvsd"],
         "hfp-msbc" => &["msbc"],
         "hfp-lc3-swb" => &["lc3_swb"],
+        "hfp-lc3-a127" => &["lc3_a127"],
         _ => &[],
     }
 }
@@ -456,7 +460,7 @@ monitor.bluez.properties = {
             codecs: vec!["sbc".into(), "sbc_xq".into()],
         };
         // cvsd is mandatory so only the wideband codecs are missing
-        assert_eq!(c.missing_hfp(), vec!["msbc", "lc3_swb"]);
+        assert_eq!(c.missing_hfp(), vec!["msbc", "lc3_swb", "lc3_a127"]);
         assert!(c.allows("sbc") && c.allows("cvsd") && !c.allows("aac"));
     }
 

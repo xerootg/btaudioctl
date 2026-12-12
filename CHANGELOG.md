@@ -6,6 +6,15 @@ All notable changes to btaudioctl are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The doctor knows PipeWire's `lc3_a127` call codec (LC3 at 24 kHz, HFP codec
+  id 127, what AirPods Pro negotiate): a `bluez5.codecs` allowlist without it
+  left those headsets with no microphone ("failed to get HFP codec 127"), and
+  the fix now adds it.
+- `connect`/`stats`/... lookups: an exact device name wins over fragments of
+  longer names.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

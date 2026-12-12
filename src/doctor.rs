@@ -335,7 +335,7 @@ fn check_hfp_narrowband(snap: &Snapshot) -> Vec<Finding> {
         if codecs.iter().any(|c| c != "cvsd") {
             continue;
         }
-        let wideband: Vec<&str> = ["msbc", "lc3_swb"]
+        let wideband: Vec<&str> = ["msbc", "lc3_swb", "lc3_a127"]
             .into_iter()
             .filter(|c| snap.host.installed_codecs.iter().any(|i| i == c))
             .collect();
@@ -866,7 +866,10 @@ mod tests {
         assert!(hfp.detail.contains("filters the call codecs"));
         match &hfp.fixes[0].action {
             Action::WriteCodecConfig { codecs, .. } => {
-                assert_eq!(codecs, &["sbc", "sbc_xq", "aac", "msbc", "lc3_swb"]);
+                assert_eq!(
+                    codecs,
+                    &["sbc", "sbc_xq", "aac", "msbc", "lc3_swb", "lc3_a127"]
+                );
             }
             other => panic!("expected config fix, got {other:?}"),
         }

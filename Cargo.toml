@@ -22,6 +22,16 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 regex = "1"
 libc = "0.2"
+# The click-to-open HUD (feature `hud`, on by default). `--no-default-features`
+# builds the CLI and tray alone, without a GUI toolkit.
+iced = { version = "0.14", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "wayland", "x11", "canvas"], optional = true }
+# Cargo.lock pins winit-core/winit-common to 0.31.0-beta.2 for this: see ARCHITECTURE.md.
+iced_layershell = { version = "0.19", optional = true, default-features = false }
+wayland-client = { version = "0.31", optional = true }
+
+[features]
+default = ["hud"]
+hud = ["dep:iced", "dep:iced_layershell", "dep:wayland-client"]
 
 [dev-dependencies]
 tempfile = "3"
@@ -40,7 +50,7 @@ license-file = ["LICENSE", "0"]
 section = "sound"
 priority = "optional"
 depends = "$auto, pipewire-bin, pulseaudio-utils, bluez"
-recommends = "wireplumber, pipewire-pulse"
+recommends = "wireplumber, pipewire-pulse, libvulkan1, mesa-vulkan-drivers"
 suggests = "libspa-0.2-modules-extra"
 extended-description = """\
 One place to see your Bluetooth headsets, catch the ways the PipeWire/BlueZ

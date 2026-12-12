@@ -12,12 +12,13 @@ use anyhow::Result;
 use ksni::TrayMethods;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 /// How often vendor settings are re-read when nothing changed them.
 const VENDOR_REFRESH: Duration = Duration::from_secs(30);
 
-enum Msg {
+#[derive(Debug, Clone)]
+pub(crate) enum Msg {
     SetProfile {
         card: String,
         profile: String,
@@ -54,11 +55,27 @@ enum Msg {
     AptxMaxLevel {
         level: Option<u8>,
     },
+    /// Proactive adaptation on or off (HUD only).
+    #[allow(dead_code)]
+    AptxAdaptation {
+        on: bool,
+    },
+    /// Time-to-play targets from the sink, or the defaults (HUD only).
+    #[allow(dead_code)]
+    AptxTtp {
+        sink: bool,
+    },
     /// Restart WirePlumber and reconnect one headset so aptX settings take effect.
     AptxApply {
         address: String,
     },
     Refresh,
+    /// Open or close the HUD window (a click on the tray icon).
+    /// Open or close the HUD; `at` is where the tray icon was clicked, when the host says.
+    ToggleHud {
+        #[cfg_attr(not(feature = "hud"), allow(dead_code))]
+        at: Option<(i32, i32)>,
+    },
     Quit,
 }
 
@@ -668,14 +685,21 @@ fn profile_label(p: &pw::Profile) -> String {
 }
 
 impl ksni::Tray for State {
-    /// Left-click opens the menu (ItemIsMenu); there is nothing else to show.
-    const MENU_ON_ACTIVATE: bool = true;
+    /// With the `hud` feature a left click toggles the HUD window (`activate`);
+    /// without it there is nothing but the menu to show, so the host opens
+    /// the menu on a left click (`ItemIsMenu`).
+    const MENU_ON_ACTIVATE: bool = !cfg!(feature = "hud");
 
     fn id(&self) -> String {
         env!("CARGO_PKG_NAME").into()
     }
     fn title(&self) -> String {
         "Bluetooth audio".into()
+    }
+    fn activate(&mut self, x: i32, y: i32) {
+        let _ = self.tx.send(Msg::ToggleHud {
+            at: (x != 0 || y != 0).then_some((x, y)),
+        });
     }
     fn icon_name(&self) -> String {
         match self
@@ -795,14 +819,162 @@ impl ksni::Tray for State {
     }
 }
 
-struct Loop {
+/// What the tray menu and the HUD both show: one copy per refresh.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Shared {
+    pub snap: Option<Snapshot>,
+    pub findings: Vec<Finding>,
+    pub aptx: Option<wp_config::AptxConfig>,
+    pub aptx_overrides_honoured: bool,
+    pub vendor: HashMap<String, VendorStatus>,
+}
+
+/// The tray's working half: refreshes the picture of the stack, keeps the vendor
+/// control sessions, and carries out menu actions. Driven by [`run`] (a plain tokio
+/// loop) or by the HUD's iced daemon, which shows the same [`Shared`] data in a window.
+pub(crate) struct Engine {
     handle: ksni::Handle<State>,
     sessions: HashMap<String, Box<dyn VendorControl>>,
     last_vendor: HashMap<String, Instant>,
+    pub shared: Shared,
 }
 
-impl Loop {
-    async fn refresh(&mut self, force_vendor: bool) {
+/// What the driver should do after an action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flow {
+    Continue,
+    ToggleHud,
+    Quit,
+}
+
+/// Builds the tray icon and its engine. The receiver carries menu activations.
+pub(crate) async fn start() -> Result<(Engine, UnboundedReceiver<Msg>)> {
+    let (tx, rx) = unbounded_channel();
+    let state = State {
+        snap: None,
+        aptx: None,
+        aptx_overrides_honoured: false,
+        findings: Vec::new(),
+        vendor: HashMap::new(),
+        busy: false,
+        tx,
+    };
+    let handle = state.spawn().await?;
+    Ok((
+        Engine {
+            handle,
+            sessions: HashMap::new(),
+            last_vendor: HashMap::new(),
+            shared: Shared::default(),
+        },
+        rx,
+    ))
+}
+
+impl Engine {
+    pub async fn set_busy(&self, busy: bool) {
+        self.handle.update(|t: &mut State| t.busy = busy).await;
+    }
+
+    pub async fn shutdown(self) {
+        self.handle.shutdown().await;
+    }
+
+    /// Carries out one menu action. The caller refreshes afterwards.
+    pub async fn handle(&mut self, msg: Msg) -> Result<Flow> {
+        let mut force_vendor = false;
+        let result: Result<()> = match msg {
+            Msg::SetProfile { card, profile } => pw::set_card_profile(&card, &profile).await,
+            Msg::SetDefault { sink, source } => {
+                pw::set_defaults(sink.as_deref(), source.as_deref()).await
+            }
+            Msg::Reconnect { address } => bluez::reconnect(&address).await,
+            Msg::Connect { address } => autoconnect::connect(&address).await,
+            Msg::Disconnect { address } => {
+                async {
+                    let prefs = autoconnect::Prefs::load()?;
+                    autoconnect::disconnect(&prefs, &address).await
+                }
+                .await
+            }
+            Msg::AutoConnect { address, on } => {
+                async {
+                    let mut prefs = autoconnect::Prefs::load()?;
+                    prefs.set_auto_connect(&address, on);
+                    prefs.save()?;
+                    if let Ok(mut snap) = Snapshot::capture().await {
+                        snap.apply_prefs(&prefs);
+                        autoconnect::reconcile(&snap).await?;
+                    }
+                    Ok(())
+                }
+                .await
+            }
+            Msg::Apply(action) => doctor::apply_action(&action).await,
+            Msg::Vendor { address, cmd } => {
+                force_vendor = true;
+                self.vendor_apply(&address, cmd).await
+            }
+            Msg::AptxTiming { address, timing } => {
+                async {
+                    let mut cfg = wp_config::AptxConfig::load()?.unwrap_or_default();
+                    cfg.set_override(&address, timing);
+                    if !wp_config::aptx_overrides_honoured() {
+                        if let Some(t) = timing {
+                            cfg.set_default_timing(t);
+                        }
+                    }
+                    cfg.save().await
+                }
+                .await
+            }
+            Msg::AptxMaxLevel { level } => {
+                async {
+                    let mut cfg = wp_config::AptxConfig::load()?.unwrap_or_default();
+                    cfg.set_max_level(&level.map_or("auto".to_string(), |l| l.to_string()))?;
+                    cfg.save().await
+                }
+                .await
+            }
+            Msg::AptxAdaptation { on } => {
+                async {
+                    let mut cfg = wp_config::AptxConfig::load()?.unwrap_or_default();
+                    cfg.set_adaptation(on);
+                    cfg.save().await
+                }
+                .await
+            }
+            Msg::AptxTtp { sink } => {
+                async {
+                    let mut cfg = wp_config::AptxConfig::load()?.unwrap_or_default();
+                    cfg.set_ttp(if sink { "sink" } else { "default" })?;
+                    cfg.save().await
+                }
+                .await
+            }
+            Msg::AptxApply { address } => {
+                async {
+                    doctor::apply_action(&Action::RestartWirePlumber).await?;
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    bluez::reconnect(&address).await
+                }
+                .await
+            }
+            Msg::Refresh => {
+                force_vendor = true;
+                Ok(())
+            }
+            Msg::ToggleHud { .. } => return Ok(Flow::ToggleHud),
+            Msg::Quit => return Ok(Flow::Quit),
+        };
+        result?;
+        if force_vendor {
+            self.last_vendor.clear();
+        }
+        Ok(Flow::Continue)
+    }
+
+    pub async fn refresh(&mut self, force_vendor: bool) {
         let (snap, findings) = match Snapshot::capture().await {
             Ok(s) => {
                 // Keep BlueZ's Blocked flag in step with the auto-connect choices
@@ -844,16 +1016,14 @@ impl Loop {
             .retain(|a, _| targets.iter().any(|(t, _, _)| t == a));
         let aptx = wp_config::AptxConfig::load().unwrap_or_default();
         let honoured = wp_config::aptx_overrides_honoured();
-        self.handle
-            .update(|t: &mut State| {
-                t.snap = snap;
-                t.findings = findings;
-                t.aptx = aptx;
-                t.aptx_overrides_honoured = honoured;
-                t.vendor
-                    .retain(|a, _| targets.iter().any(|(t, _, _)| t == a));
-            })
-            .await;
+        self.shared.snap = snap;
+        self.shared.findings = findings;
+        self.shared.aptx = aptx;
+        self.shared.aptx_overrides_honoured = honoured;
+        self.shared
+            .vendor
+            .retain(|a, _| targets.iter().any(|(t, _, _)| t == a));
+        self.push().await;
         for (address, kind, pid) in targets {
             let due = self
                 .last_vendor
@@ -866,24 +1036,32 @@ impl Loop {
             match self.vendor_status(&address, kind, pid).await {
                 Ok(st) => {
                     self.last_vendor.insert(address.clone(), Instant::now());
-                    self.handle
-                        .update(|t: &mut State| {
-                            t.vendor.insert(address.clone(), st);
-                        })
-                        .await;
+                    self.shared.vendor.insert(address.clone(), st);
+                    self.push().await;
                 }
                 Err(e) => {
                     tracing::warn!("{} controls unavailable: {e:#}", kind.label());
                     self.sessions.remove(&address);
                     self.last_vendor.insert(address.clone(), Instant::now());
-                    self.handle
-                        .update(|t: &mut State| {
-                            t.vendor.remove(&address);
-                        })
-                        .await;
+                    self.shared.vendor.remove(&address);
+                    self.push().await;
                 }
             }
         }
+    }
+
+    /// Copies the shared picture into the tray menu's state.
+    async fn push(&self) {
+        let shared = self.shared.clone();
+        self.handle
+            .update(move |t: &mut State| {
+                t.snap = shared.snap;
+                t.findings = shared.findings;
+                t.aptx = shared.aptx;
+                t.aptx_overrides_honoured = shared.aptx_overrides_honoured;
+                t.vendor = shared.vendor;
+            })
+            .await;
     }
 
     async fn session(
@@ -941,92 +1119,36 @@ impl Loop {
     }
 }
 
+/// The tray without a HUD: a tokio loop over the engine.
+#[allow(dead_code)]
 pub async fn run(interval_secs: u64) -> Result<()> {
-    let (tx, mut rx) = unbounded_channel();
-    let state = State {
-        snap: None,
-        aptx: None,
-        aptx_overrides_honoured: false,
-        findings: Vec::new(),
-        vendor: HashMap::new(),
-        busy: false,
-        tx,
-    };
-    let handle = state.spawn().await?;
-    let mut lp = Loop {
-        handle,
-        sessions: HashMap::new(),
-        last_vendor: HashMap::new(),
-    };
-    lp.refresh(true).await;
+    let (mut engine, mut rx) = start().await?;
+    engine.refresh(true).await;
     let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
     loop {
         tokio::select! {
-            _ = ticker.tick() => lp.refresh(false).await,
+            _ = ticker.tick() => engine.refresh(false).await,
             Some(msg) = rx.recv() => {
-                lp.handle.update(|t: &mut State| t.busy = true).await;
-                let mut force_vendor = false;
-                let result: Result<()> = match msg {
-                    Msg::SetProfile { card, profile } => pw::set_card_profile(&card, &profile).await,
-                    Msg::SetDefault { sink, source } => pw::set_defaults(sink.as_deref(), source.as_deref()).await,
-                    Msg::Reconnect { address } => bluez::reconnect(&address).await,
-                    Msg::Connect { address } => autoconnect::connect(&address).await,
-                    Msg::Disconnect { address } => async {
-                        let prefs = autoconnect::Prefs::load()?;
-                        autoconnect::disconnect(&prefs, &address).await
+                engine.set_busy(true).await;
+                let flow = match engine.handle(msg).await {
+                    Ok(f) => f,
+                    Err(e) => {
+                        tracing::error!("action failed: {e:#}");
+                        Flow::Continue
                     }
-                    .await,
-                    Msg::AutoConnect { address, on } => async {
-                        let mut prefs = autoconnect::Prefs::load()?;
-                        prefs.set_auto_connect(&address, on);
-                        prefs.save()?;
-                        if let Ok(mut snap) = Snapshot::capture().await {
-                            snap.apply_prefs(&prefs);
-                            autoconnect::reconcile(&snap).await?;
-                        }
-                        Ok(())
-                    }
-                    .await,
-                    Msg::Apply(action) => doctor::apply_action(&action).await,
-                    Msg::Vendor { address, cmd } => {
-                        force_vendor = true;
-                        lp.vendor_apply(&address, cmd).await
-                    }
-                    Msg::AptxTiming { address, timing } => async {
-                        let mut cfg = wp_config::AptxConfig::load()?.unwrap_or_default();
-                        cfg.set_override(&address, timing);
-                        if !wp_config::aptx_overrides_honoured() {
-                            if let Some(t) = timing {
-                                cfg.set_default_timing(t);
-                            }
-                        }
-                        cfg.save().await
-                    }
-                    .await,
-                    Msg::AptxMaxLevel { level } => async {
-                        let mut cfg = wp_config::AptxConfig::load()?.unwrap_or_default();
-                        cfg.set_max_level(&level.map_or("auto".to_string(), |l| l.to_string()))?;
-                        cfg.save().await
-                    }
-                    .await,
-                    Msg::AptxApply { address } => async {
-                        doctor::apply_action(&Action::RestartWirePlumber).await?;
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                        bluez::reconnect(&address).await
-                    }
-                    .await,
-                    Msg::Refresh => { force_vendor = true; Ok(()) }
-                    Msg::Quit => break,
                 };
-                if let Err(e) = result {
-                    tracing::error!("action failed: {e:#}");
+                match flow {
+                    Flow::Quit => break,
+                    Flow::ToggleHud => tracing::info!("no HUD in this build (feature `hud`)"),
+                    Flow::Continue => {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        engine.refresh(false).await;
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(600)).await;
-                lp.refresh(force_vendor).await;
-                lp.handle.update(|t: &mut State| t.busy = false).await;
+                engine.set_busy(false).await;
             }
         }
     }
-    lp.handle.shutdown().await;
+    engine.shutdown().await;
     Ok(())
 }

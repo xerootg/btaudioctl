@@ -24,8 +24,24 @@ btaudioctl reconnect <device>  # drop and re-establish the link (refused while a
 btaudioctl connect <device>    # connect now;  disconnect <device>  drops it (refused while audio plays)
 btaudioctl autoconnect <device> off   # refuse the headset's own connection attempts (it stays on your other host)
 btaudioctl codec <device> aac  # switch the A2DP codec (no reconnect); without a name, list them
-btaudioctl tray                # StatusNotifierItem tray with all of the above
+btaudioctl stats <device>      # link stats: bitrate level + its history, sink delay, PipeWire timing/xruns, HCI counters
+btaudioctl tray                # StatusNotifierItem tray with all of the above; a click opens the HUD
+btaudioctl hud                 # the HUD on its own
 ```
+
+The HUD is a flyout in the corner the tray lives in, flat and typographic
+(Metro) with quick-settings tiles: the selected headset with battery and
+codec, tiles for noise cancelling, auto-connect and connect / disconnect that
+carry their state (and the reason when one is held), the vendor's modes, the
+other devices with their own connect buttons, a stats page with the live
+bitrate level, backlog and drift, and the aptX knobs. The tray icon toggles
+it; Escape or a click outside closes it. On a compositor with the layer-shell
+protocol (KDE Plasma, wlroots) it is a layer surface over the work area, so it
+sits above the panel like the desktop's own popups; elsewhere (X11, GNOME) it
+is a borderless window that closes when it loses focus. `BTAUDIOCTL_HUD=window`
+or `=layer` forces one. It is the `hud` cargo feature (on by default);
+`--no-default-features` builds the CLI and the context-menu tray alone, with
+no GUI toolkit.
 
 aptX Adaptive knobs (once the optional plugin below is installed; the timing
 mode is the one that decides between sound and silence on a given firmware,
@@ -124,7 +140,10 @@ or `/usr/bin`.
 
 Runtime needs: PipeWire with WirePlumber, `pw-dump`/`pw-link`/`pw-metadata`
 (pipewire-bin), `pactl` (pulseaudio-utils on Ubuntu, libpulse on Arch),
-BlueZ. No root.
+BlueZ. The HUD renders with wgpu (Vulkan) and falls back to software; it
+needs a Wayland or X11 session and libxkbcommon, which every desktop has.
+`stats` reads the HCI counters through an unprivileged ioctl and PipeWire's
+timing through `pw-top`. No root.
 
 The tray uses the StatusNotifierItem protocol: native on Plasma, needs the
 AppIndicator extension on GNOME.

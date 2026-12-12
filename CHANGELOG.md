@@ -26,6 +26,16 @@ All notable changes to btaudioctl are recorded here. The format follows
   tray, `connect` / `disconnect` commands and tray items, and a doctor check
   (`autoconnect-drift`) that repairs the flag when the tray is not running.
 
+- `btaudioctl stats <device>` (and `--json`): bitrate level with its history
+  and reasons, drift and backlog, transport delay and volume, PipeWire quantum
+  and xruns, HCI counters.
+- A HUD: a click on the tray icon opens a flat, typographic flyout with
+  quick-settings tiles (devices, stats, aptX knobs); `btaudioctl hud` opens
+  it on its own. On KDE Plasma and wlroots compositors it is a layer surface
+  anchored to the tray's corner above the panel (Escape or a click outside
+  closes it); elsewhere a borderless window. Cargo feature `hud`, on by
+  default.
+
 ### Changed
 
 - `install-user-plugin.sh` keeps an existing drop-in on re-run (the settings

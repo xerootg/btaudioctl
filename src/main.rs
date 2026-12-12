@@ -8,8 +8,11 @@
 mod autoconnect;
 mod bluez;
 mod doctor;
+#[cfg(feature = "hud")]
+mod hud;
 mod model;
 mod pw;
+mod stats;
 mod tray;
 mod vendor;
 mod wp_config;
@@ -42,10 +45,18 @@ enum Cmd {
         force: bool,
     },
     /// Run the tray icon (StatusNotifierItem; Plasma, and GNOME with AppIndicator).
+    /// A click on the icon opens the HUD window.
     Tray {
         /// Seconds between refreshes.
         #[arg(long, default_value_t = 5)]
         interval: u64,
+    },
+    /// Open the HUD window on its own (with a tray icon while it is up).
+    #[cfg(feature = "hud")]
+    Hud {
+        /// Page to open on: devices | stats | aptx.
+        #[arg(long)]
+        page: Option<String>,
     },
     /// Switch a device's card profile (e.g. a2dp-sink, headset-head-unit).
     Profile { device: String, profile: String },
@@ -89,6 +100,13 @@ enum Cmd {
         /// Apply even while audio is playing or a call is up.
         #[arg(long)]
         force: bool,
+    },
+    /// Link and stream statistics for a headset: codec, bitrate level and its history,
+    /// transport delay, PipeWire timing and xruns, HCI counters.
+    Stats {
+        device: String,
+        #[arg(long)]
+        json: bool,
     },
     /// Dump the joined BlueZ + PipeWire snapshot as JSON.
     Json,
@@ -206,8 +224,7 @@ fn parse_onoff(s: &str) -> Result<bool> {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn".into()),
@@ -216,6 +233,17 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    // The HUD's window system wants the main thread, so it builds its own runtime.
+    #[cfg(feature = "hud")]
+    match &cli.cmd {
+        Cmd::Tray { interval } => return hud::run(*interval, false, None),
+        Cmd::Hud { page } => return hud::run(3, true, page.as_deref()),
+        _ => {}
+    }
+    tokio::runtime::Runtime::new()?.block_on(async_main(cli))
+}
+
+async fn async_main(cli: Cli) -> Result<()> {
     match cli.cmd {
         Cmd::Status => {
             let snap = model::Snapshot::capture().await?;
@@ -241,7 +269,10 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+        #[cfg(not(feature = "hud"))]
         Cmd::Tray { interval } => tray::run(interval).await?,
+        #[cfg(feature = "hud")]
+        Cmd::Tray { .. } | Cmd::Hud { .. } => unreachable!("handled in main"),
         Cmd::Profile { device, profile } => {
             let snap = model::Snapshot::capture().await?;
             let hs = snap.find(&device)?;
@@ -519,6 +550,16 @@ async fn main() -> Result<()> {
                 if changed {
                     println!("not applied yet: run `btaudioctl aptx --apply` when no audio is playing (restarts WirePlumber, reconnects the headset)");
                 }
+            }
+        }
+        Cmd::Stats { device, json } => {
+            let snap = model::Snapshot::capture().await?;
+            let hs = snap.find(&device)?;
+            let st = stats::Stats::gather(&snap, hs).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&st)?);
+            } else {
+                print!("{}", st.render());
             }
         }
         Cmd::Json => {

@@ -178,6 +178,12 @@ pub struct Headset {
     pub source: Option<NodeRef>,
     pub active_codec: Option<String>,
     pub transport_state: Option<String>,
+    /// Sink-reported playback delay in ms (A2DP delay reporting).
+    pub transport_delay_ms: Option<f32>,
+    /// A2DP absolute volume 0..=127.
+    pub transport_volume: Option<u16>,
+    /// `/org/bluez/hciN` the device hangs off, as N.
+    pub adapter_index: Option<u16>,
     pub is_default_sink: bool,
     pub is_default_source: bool,
 }
@@ -451,12 +457,22 @@ impl Snapshot {
                     .map(decode_endpoint)
                     .collect();
                 remote_codecs.dedup();
-                let transport_state = d
+                let transport = d
                     .transports
                     .iter()
                     .find(|t| t.state == "active")
-                    .or(d.transports.first())
-                    .map(|t| t.state.clone());
+                    .or(d.transports.first());
+                let transport_state = transport.map(|t| t.state.clone());
+                let transport_delay_ms = transport
+                    .and_then(|t| t.delay)
+                    .filter(|&v| v > 0)
+                    .map(|v| f32::from(v) / 10.0);
+                let transport_volume = transport.and_then(|t| t.volume);
+                let adapter_index = d
+                    .path
+                    .strip_prefix("/org/bluez/hci")
+                    .and_then(|r| r.split('/').next())
+                    .and_then(|n| n.parse().ok());
                 let is_default_sink = sink
                     .as_ref()
                     .map(|s| graph.defaults.sink.as_deref() == Some(&s.name))
@@ -484,6 +500,9 @@ impl Snapshot {
                     source,
                     active_codec,
                     transport_state,
+                    transport_delay_ms,
+                    transport_volume,
+                    adapter_index,
                     is_default_sink,
                     is_default_source,
                 }

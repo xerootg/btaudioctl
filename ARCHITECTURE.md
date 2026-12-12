@@ -67,6 +67,51 @@ settings every 30 s or right after a command.
 - **Apple AAP** (next): L2CAP PSM 0x1001, see LibrePods; needs BlueZ
   `DeviceID = bluetooth:004C:...` for some features.
 
+## HUD (`hud`, feature `hud`)
+
+The tray and the HUD are one process. `tray::Engine` is the working half
+(refresh the snapshot, keep one vendor control session per headset, carry out
+menu actions); `tray::run` drives it from a plain tokio loop when the feature
+is off. With it on, `hud::run` owns the main thread with an iced *daemon*
+(no window until the tray icon is clicked, no exit when it closes) and the
+engine sits behind an async mutex on a tokio runtime the HUD creates, so every
+tray message and every HUD action go through the same `Engine::handle`, and
+the menu and the window show the same `tray::Shared` picture. The vendor
+session is shared for a reason: a headset accepts one RFCOMM control
+connection, so a second window-side session would fail. The HUD never talks
+to BlueZ or PipeWire directly; it sends `tray::Msg`.
+
+Two ways onto the screen, one `update`/`view`. A Wayland client cannot place
+a toplevel window, so where the compositor offers `zwlr_layer_shell_v1`
+(probed over a throwaway connection at start, because the layer-shell runtime
+aborts without it) the HUD runs on `iced_layershell`: the daemon starts in
+`Background` mode with no surface, and a tray click opens one layer surface
+anchored to all four edges with no exclusive zone of its own, so it takes the
+work area (panels keep their place and stay clickable) and the flyout box is
+aligned inside it to the corner the click came from (`activate(x, y)` from
+the host, bottom right when it says nothing). The rest of the surface is
+clear; it holds the keyboard (`Exclusive`, so Escape works) and a click on it
+closes the flyout. Without layer shell, `iced::daemon` opens a borderless
+always-on-top window that closes on focus loss. The tray's `ItemIsMenu` is
+false only with the feature on, so a left click reaches `activate` instead of
+opening the menu.
+
+`Cargo.lock` pins `winit-core`/`winit-common` to 0.31.0-beta.2: the
+`iced_exdevtools` that `iced_layershell` 0.19 pulls in does not build against
+beta.5 (a non-exhaustive enum). `cargo update` will undo that; keep the pin
+until upstream catches up.
+
+## Stats (`stats`)
+
+`btaudioctl stats` and the HUD's stats page read four side channels a normal
+user can: the HCI device counters (the `HCIGETDEVINFO` ioctl on a raw
+Bluetooth socket, which needs no capability because it never binds),
+`pw-top -b` for per-node quantum, rate, wait/busy and xruns (the public bluez
+node is a follower; the driver node it runs under carries the numbers), the
+A2DP transport's `Delay` and `Volume` from BlueZ, and the aptX Adaptive
+plugin's own journal lines (negotiated row, level changes with their reason,
+the periodic drift line). Each parser is a pure function with a fixture test.
+
 ## Auto-connect (`autoconnect`)
 
 A headset paired to two hosts connects to whichever it last saw. BlueZ has

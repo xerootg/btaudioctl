@@ -29,6 +29,10 @@ pub struct Transport {
     pub path: String,
     pub state: String,
     pub codec: u8,
+    /// Sink-reported playback delay in 1/10 ms (A2DP delay reporting), when it reports.
+    pub delay: Option<u16>,
+    /// A2DP absolute volume 0..=127, when the sink supports it.
+    pub volume: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -98,6 +102,9 @@ fn get_bool(p: &Props, k: &str) -> bool {
 }
 fn get_u8(p: &Props, k: &str) -> Option<u8> {
     p.get(k).and_then(|v| u8::try_from(v.clone()).ok())
+}
+fn get_u16(p: &Props, k: &str) -> Option<u16> {
+    p.get(k).and_then(|v| u16::try_from(v.clone()).ok())
 }
 fn get_u32(p: &Props, k: &str) -> Option<u32> {
     p.get(k).and_then(|v| u32::try_from(v.clone()).ok())
@@ -192,6 +199,8 @@ pub async fn list_devices() -> Result<Vec<Device>> {
                                 path: path.clone(),
                                 state: get_str(props, "State").unwrap_or_default(),
                                 codec: get_u8(props, "Codec").unwrap_or(0xff),
+                                delay: get_u16(props, "Delay"),
+                                volume: get_u16(props, "Volume"),
                             },
                         ));
                     }

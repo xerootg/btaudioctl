@@ -285,7 +285,9 @@ pub fn sidetone_value(s: &str) -> Option<u8> {
 }
 
 /// A live control session with one device. Methods block on Bluetooth I/O.
-pub trait VendorControl: Send {
+/// `Sync` as well as `Send`: the tray keeps sessions behind an async mutex that the
+/// HUD's tasks hold across awaits.
+pub trait VendorControl: Send + Sync {
     #[allow(dead_code)]
     fn kind(&self) -> VendorKind;
     fn status(&mut self) -> Result<VendorStatus>;

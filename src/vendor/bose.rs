@@ -383,7 +383,7 @@ pub fn parse_frames(data: &[u8]) -> Vec<Frame> {
 }
 
 /// Byte transport under the protocol. Mocked in tests.
-pub trait Transport: Send {
+pub trait Transport: Send + Sync {
     /// Send one packet and return whatever the device answers. With
     /// `drain`, keep reading until the device goes quiet (multi-frame
     /// replies such as the mode list).

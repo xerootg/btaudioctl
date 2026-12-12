@@ -54,6 +54,8 @@ struct State {
     vendor: HashMap<String, VendorStatus>,
     /// aptX Adaptive plugin settings, when the user plugin is installed.
     aptx: Option<wp_config::AptxConfig>,
+    /// Per-headset aptX overrides reach the plugin (patched PipeWire).
+    aptx_overrides_honoured: bool,
     busy: bool,
     tx: UnboundedSender<Msg>,
 }
@@ -236,7 +238,16 @@ impl State {
         let enabled = !self.busy;
         vec![
             SubMenu {
-                label: format!("aptX Adaptive timing: {}", cfg.timing_for(address).label()),
+                label: format!(
+                    "aptX Adaptive timing: {}{}",
+                    cfg.effective_timing(address, self.aptx_overrides_honoured)
+                        .label(),
+                    if self.aptx_overrides_honoured {
+                        ""
+                    } else {
+                        " (global until overlay)"
+                    }
+                ),
                 icon_name: "preferences-system".into(),
                 submenu: vec![RadioGroup {
                     selected,
@@ -696,11 +707,13 @@ impl Loop {
         self.sessions
             .retain(|a, _| targets.iter().any(|(t, _, _)| t == a));
         let aptx = wp_config::AptxConfig::load().unwrap_or_default();
+        let honoured = wp_config::aptx_overrides_honoured();
         self.handle
             .update(|t: &mut State| {
                 t.snap = snap;
                 t.findings = findings;
                 t.aptx = aptx;
+                t.aptx_overrides_honoured = honoured;
                 t.vendor
                     .retain(|a, _| targets.iter().any(|(t, _, _)| t == a));
             })
@@ -797,6 +810,7 @@ pub async fn run(interval_secs: u64) -> Result<()> {
     let state = State {
         snap: None,
         aptx: None,
+        aptx_overrides_honoured: false,
         findings: Vec::new(),
         vendor: HashMap::new(),
         busy: false,
@@ -828,6 +842,11 @@ pub async fn run(interval_secs: u64) -> Result<()> {
                     Msg::AptxTiming { address, timing } => async {
                         let mut cfg = wp_config::AptxConfig::load()?.unwrap_or_default();
                         cfg.set_override(&address, timing);
+                        if !wp_config::aptx_overrides_honoured() {
+                            if let Some(t) = timing {
+                                cfg.set_default_timing(t);
+                            }
+                        }
                         cfg.save().await
                     }
                     .await,

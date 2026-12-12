@@ -268,6 +268,12 @@ pub fn installed_codecs() -> Vec<String> {
 }
 
 /// State of the optional aptX Adaptive stack (contrib/aptx-adaptive).
+/// Whether per-headset aptX overrides reach the plugin (see
+/// `AptxConfig::effective_timing`).
+pub fn aptx_overrides_honoured() -> bool {
+    AptxStack::probe().system_plugin_patched
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct AptxStack {
     /// The user-level codec plugin, when installed.
@@ -662,10 +668,22 @@ impl AptxConfig {
             .find(|(a, _)| *a == want)
             .map(|(_, t)| t)
     }
-    /// Effective timing for one headset.
+    /// Effective timing for one headset, assuming overrides are honoured.
     pub fn timing_for(&self, address: &str) -> Timing {
         self.override_for(address)
             .unwrap_or_else(|| self.default_timing())
+    }
+    /// Effective timing for one headset on this system. Stock PipeWire 1.6
+    /// hands the plugin an empty settings dict for A2DP (it logs
+    /// "source-type N for <unknown device>"), so per-headset overrides are
+    /// only honoured once the patched `libspa-bluez5.so` overlay is in; until
+    /// then the global default is what every headset gets.
+    pub fn effective_timing(&self, address: &str, overrides_honoured: bool) -> Timing {
+        if overrides_honoured {
+            self.timing_for(address)
+        } else {
+            self.default_timing()
+        }
     }
     /// `None` removes the override so the headset follows the default again.
     pub fn set_override(&mut self, address: &str, t: Option<Timing>) {
@@ -733,7 +751,7 @@ impl AptxConfig {
         self.get(K_SLOT)
     }
 
-    pub fn render_status(&self) -> String {
+    pub fn render_status(&self, overrides_honoured: bool) -> String {
         let mut out = String::new();
         out.push_str(&format!(
             "slot:            {}\n",
@@ -756,7 +774,15 @@ impl AptxConfig {
             self.default_timing().label()
         ));
         for (a, t) in self.overrides() {
-            out.push_str(&format!("  override:      {a} -> {}\n", t.label()));
+            out.push_str(&format!(
+                "  override:      {a} -> {}{}\n",
+                t.label(),
+                if overrides_honoured {
+                    ""
+                } else {
+                    "  (ignored: stock PipeWire, overlay not installed)"
+                }
+            ));
         }
         out.push_str(&format!(
             "start low:       {}\n",

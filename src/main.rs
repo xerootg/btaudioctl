@@ -315,6 +315,7 @@ async fn main() -> Result<()> {
                     wp_config::contrib_aptx_dir()
                 ),
             };
+            let honoured = wp_config::aptx_overrides_honoured();
             let mut only: Option<String> = None;
             let changed = match knob {
                 None => false,
@@ -327,11 +328,19 @@ async fn main() -> Result<()> {
                         })?),
                     };
                     cfg.set_override(&hs.address, t);
+                    if !honoured {
+                        // Record the override for when the overlay arrives, but
+                        // make the change take effect today via the default.
+                        if let Some(t) = t {
+                            cfg.set_default_timing(t);
+                        }
+                        println!("note: stock PipeWire does not pass the headset address to the plugin, so per-headset timing is applied as the default for every headset until the overlay packages are installed");
+                    }
                     only = Some(hs.address.clone());
                     println!(
                         "{}: timing {}",
                         hs.label(),
-                        cfg.timing_for(&hs.address).label()
+                        cfg.effective_timing(&hs.address, honoured).label()
                     );
                     true
                 }
@@ -371,7 +380,7 @@ async fn main() -> Result<()> {
             if apply {
                 restart_and_reconnect(&snap, only.as_deref(), force).await?;
             } else {
-                print!("{}", cfg.render_status());
+                print!("{}", cfg.render_status(honoured));
                 for h in snap.connected() {
                     if h.remote_codecs.iter().any(|c| {
                         c.pw_name
@@ -381,7 +390,7 @@ async fn main() -> Result<()> {
                         println!(
                             "{}: timing {}",
                             h.label(),
-                            cfg.timing_for(&h.address).label()
+                            cfg.effective_timing(&h.address, honoured).label()
                         );
                     }
                 }

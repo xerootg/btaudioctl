@@ -282,6 +282,9 @@ impl State {
         }
         let mut label = format!("{}  —  {}", h.alias, h.short_status());
         if let Some(vs) = self.vendor.get(&h.address) {
+            if let (None, Some(b)) = (h.battery, vs.battery) {
+                label = format!("{}  —  {b}% · {}", h.alias, h.short_status());
+            }
             let s = vs.summary();
             if !s.is_empty() {
                 label.push_str(" · ");
@@ -602,6 +605,47 @@ impl State {
                 .into(),
             );
         }
+        if !vs.parts.is_empty() {
+            items.insert(
+                0,
+                StandardItem {
+                    label: format!(
+                        "Battery: {}",
+                        vs.parts
+                            .iter()
+                            .map(vendor::BatteryPart::render)
+                            .collect::<Vec<_>>()
+                            .join(" · ")
+                    ),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        // The vendor's own long tail of settings: one submenu per group.
+        let mut groups: Vec<&str> = Vec::new();
+        for s in &vs.settings {
+            if !groups.contains(&s.group.as_str()) {
+                groups.push(&s.group);
+            }
+        }
+        for g in groups {
+            let submenu = vs
+                .settings
+                .iter()
+                .filter(|s| s.group == g)
+                .map(|s| self.setting_item(address, s, enabled))
+                .collect();
+            items.push(
+                SubMenu {
+                    label: g.to_string(),
+                    submenu,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
         if !vs.firmware.is_empty() {
             items.push(
                 StandardItem {
@@ -613,6 +657,148 @@ impl State {
             );
         }
         items
+    }
+
+    /// One generic setting as a menu entry: a checkmark, a radio submenu, or
+    /// a plain line when it is read-only.
+    fn setting_item(
+        &self,
+        address: &str,
+        s: &vendor::Setting,
+        enabled: bool,
+    ) -> ksni::MenuItem<Self> {
+        use ksni::menu::*;
+        use vendor::{SettingKind, SettingValue};
+        let enabled = enabled && s.writable;
+        let addr = address.to_string();
+        let key = s.key.clone();
+        let set = move |this: &mut Self, value: String| {
+            let _ = this.tx.send(Msg::Vendor {
+                address: addr.clone(),
+                cmd: VendorCommand::Set {
+                    key: key.clone(),
+                    value,
+                },
+            });
+        };
+        let label = format!("{}: {}", s.label, s.display());
+        match &s.kind {
+            SettingKind::Toggle => {
+                let checked = s.as_bool().unwrap_or(false);
+                CheckmarkItem {
+                    label: s.label.clone(),
+                    checked,
+                    enabled,
+                    activate: Box::new(move |this: &mut Self| {
+                        set(this, vendor::onoff(!checked).to_string())
+                    }),
+                    ..Default::default()
+                }
+                .into()
+            }
+            SettingKind::Choice { options } => {
+                let values: Vec<String> = options.iter().map(|o| o.value.clone()).collect();
+                let current = match &s.value {
+                    SettingValue::Text(v) => values.iter().position(|x| x == v),
+                    _ => None,
+                };
+                SubMenu {
+                    label,
+                    submenu: vec![RadioGroup {
+                        selected: current.unwrap_or(usize::MAX),
+                        select: Box::new(move |this: &mut Self, i| {
+                            if let Some(v) = values.get(i) {
+                                set(this, v.clone());
+                            }
+                        }),
+                        options: options
+                            .iter()
+                            .map(|o| RadioItem {
+                                label: o.label.clone(),
+                                enabled,
+                                ..Default::default()
+                            })
+                            .collect(),
+                    }
+                    .into()],
+                    ..Default::default()
+                }
+                .into()
+            }
+            SettingKind::Range { min, max } => {
+                let steps = range_steps(*min, *max);
+                let current = match s.value {
+                    SettingValue::Int(v) => steps
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, x)| (**x - v).abs())
+                        .map(|(i, _)| i),
+                    _ => None,
+                };
+                let values = steps.clone();
+                SubMenu {
+                    label,
+                    submenu: vec![RadioGroup {
+                        selected: current.unwrap_or(usize::MAX),
+                        select: Box::new(move |this: &mut Self, i| {
+                            if let Some(v) = values.get(i) {
+                                set(this, v.to_string());
+                            }
+                        }),
+                        options: steps
+                            .iter()
+                            .map(|v| RadioItem {
+                                label: v.to_string(),
+                                enabled,
+                                ..Default::default()
+                            })
+                            .collect(),
+                    }
+                    .into()],
+                    ..Default::default()
+                }
+                .into()
+            }
+            SettingKind::Flags { options } => {
+                let on: Vec<String> = match &s.value {
+                    SettingValue::List(l) => l.clone(),
+                    _ => Vec::new(),
+                };
+                let set = std::sync::Arc::new(set);
+                let submenu = options
+                    .iter()
+                    .map(|o| {
+                        let checked = on.contains(&o.value);
+                        let mut next: Vec<String> =
+                            on.iter().filter(|v| **v != o.value).cloned().collect();
+                        if !checked {
+                            next.push(o.value.clone());
+                        }
+                        let set = set.clone();
+                        CheckmarkItem {
+                            label: o.label.clone(),
+                            checked,
+                            enabled,
+                            activate: Box::new(move |this: &mut Self| set(this, next.join(","))),
+                            ..Default::default()
+                        }
+                        .into()
+                    })
+                    .collect();
+                SubMenu {
+                    label,
+                    submenu,
+                    ..Default::default()
+                }
+                .into()
+            }
+            SettingKind::Text | SettingKind::Info => StandardItem {
+                label,
+                enabled: false,
+                ..Default::default()
+            }
+            .into(),
+        }
     }
 
     fn finding_menu(&self, f: &Finding) -> ksni::MenuItem<Self> {
@@ -1151,4 +1337,15 @@ pub async fn run(interval_secs: u64) -> Result<()> {
     }
     engine.shutdown().await;
     Ok(())
+}
+
+/// Menu steps for a numeric setting: every value when the span is small,
+/// else ten even steps from min to max.
+pub fn range_steps(min: i64, max: i64) -> Vec<i64> {
+    let span = max - min;
+    if span <= 12 {
+        (min..=max).collect()
+    } else {
+        (0..=10).map(|k| min + span * k / 10).collect()
+    }
 }

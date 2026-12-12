@@ -7,7 +7,7 @@ wp_config.rs  WirePlumber config: effective `bluez5.codecs`, installed codec plu
 model.rs      Snapshot = join of the above into one Headset per device + stream views; pure `build()` for tests
 doctor.rs     Checks over a Snapshot -> Findings with Fixes; Actions are data, applied by `apply_action`
 tray.rs       ksni StatusNotifierItem; sends messages to a tokio loop that applies actions and refreshes; keeps vendor sessions open
-vendor/       VendorControl trait + detect(); rfcomm.rs (AF_BLUETOOTH client socket via libc); bose.rs (BMAP)
+vendor/       VendorControl trait + detect(); rfcomm.rs / l2cap.rs (AF_BLUETOOTH client sockets via libc); bose.rs (BMAP); aap.rs (Apple)
 main.rs       clap CLI
 ```
 
@@ -64,8 +64,21 @@ settings every 30 s or right after a command.
   connect for ~1 s after the previous one closed, hence the retry loop.
 - **Sennheiser GAIA v3** (next): RFCOMM, Qualcomm GAIA framing, see
   seg6/momentum. MOMENTUM 3 (2019) is older and needs a protocol capture.
-- **Apple AAP** (next): L2CAP PSM 0x1001, see LibrePods; needs BlueZ
-  `DeviceID = bluetooth:004C:...` for some features.
+- **Apple AAP** (`vendor/aap.rs`): L2CAP PSM 0x1001 over BR/EDR, SEQPACKET,
+  unprivileged, no BlueZ DeviceID change needed for what we use. A fixed
+  handshake, then the device streams device info, every setting it has
+  (opcode 0x09, `<id> <4 bytes>`), battery per part and ear detection, and
+  keeps sending changes. Writes reuse the setting frame and are usually not
+  echoed, so the session keeps the written value until the device says
+  otherwise. A static table (`DEFS`) names the ids and their encodings;
+  ids whose encoding is not verified are exposed read-only with raw bytes,
+  unknown ids appear as `setting-xx`. See `docs/apple-aap.md`.
+
+Vendor-specific knobs that no other vendor shares live in
+`VendorStatus::settings` as generic `Setting`s (toggle, choice, range,
+flags, text, info) with a key; `VendorCommand::Set { key, value }` writes
+one. The tray builds a submenu per group from the list, the HUD a settings
+page, the CLI `set <device> <key> <value>`.
 
 ## HUD (`hud`, feature `hud`)
 

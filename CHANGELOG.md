@@ -6,6 +6,28 @@ All notable changes to btaudioctl are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Apple headsets (AirPods, Beats and anything else speaking the Apple
+  Accessory Protocol) get vendor controls: battery per bud and case, ear
+  detection state, listening modes (off / noise cancellation / transparency /
+  adaptive, limited to the model's and the configured cycle), and every
+  setting the buds report as named knobs: conversation awareness, adaptive
+  noise strength, one-bud ANC, loud sound reduction, personalized volume,
+  press-and-hold per bud, press speed and hold duration, volume swipe and
+  its speed, Digital Crown direction, microphone side, auto-answer, "Hey
+  Siri", ear detection, connect automatically, hearing aid and hearing
+  assist, heart rate and sleep detection, chime and case tone volumes, the
+  device name, and more. Settings whose encoding is not verified show
+  read-only with their raw bytes. Transport is an unprivileged L2CAP socket;
+  no root, no BlueZ configuration.
+- Generic vendor settings: `btaudioctl set <device> <key> <value>` writes
+  any named setting (`vendor <device>` lists them, `set <device> <key>`
+  shows what one takes); the tray grows a submenu per settings group and the
+  HUD a "settings" page. Bose keeps its typed commands.
+- The HUD and tray show the vendor's battery reading when BlueZ has none
+  (AirPods).
+
 ### Fixed
 
 - The doctor knows PipeWire's `lc3_a127` call codec (LC3 at 24 kHz, HFP codec

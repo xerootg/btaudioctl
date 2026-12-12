@@ -147,15 +147,17 @@ fn layer_shell_available() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
     Devices,
+    Settings,
     Stats,
     Aptx,
 }
 
 impl Page {
-    const ALL: [Page; 3] = [Page::Devices, Page::Stats, Page::Aptx];
+    const ALL: [Page; 4] = [Page::Devices, Page::Settings, Page::Stats, Page::Aptx];
     fn title(self) -> &'static str {
         match self {
             Page::Devices => "devices",
+            Page::Settings => "settings",
             Page::Stats => "stats",
             Page::Aptx => "aptx",
         }
@@ -207,6 +209,7 @@ struct Hud {
 /// main thread); `standalone` opens the flyout at once and exits when it closes.
 pub fn run(interval_secs: u64, standalone: bool, page: Option<&str>) -> Result<()> {
     let start_page = match page.map(str::to_ascii_lowercase).as_deref() {
+        Some("settings") => Page::Settings,
         Some("stats") => Page::Stats,
         Some("aptx") => Page::Aptx,
         _ => Page::Devices,
@@ -623,6 +626,7 @@ impl Hud {
         .align_y(iced::Alignment::End);
         let body: Element<'_, Message> = match self.page {
             Page::Devices => self.devices(),
+            Page::Settings => self.settings_page(),
             Page::Stats => self.stats_page(),
             Page::Aptx => self.aptx_page(),
         };
@@ -728,7 +732,8 @@ impl Hud {
             .align_y(iced::Alignment::Center),
         );
         col = col.push(text(h.short_status()).size(13).color(GREY));
-        if let Some(b) = h.battery {
+        // BlueZ has no battery for some headsets (AirPods); the vendor channel does.
+        if let Some(b) = h.battery.or(vendor.and_then(|v| v.battery)) {
             col = col.push(
                 progress_bar(0.0..=100.0, f32::from(b))
                     .length(Length::Fill)
@@ -738,6 +743,19 @@ impl Hud {
                         bar: Background::Color(if b <= 15 { ACCENT2 } else { ACCENT }),
                         border: Border::default(),
                     }),
+            );
+        }
+        if let Some(vs) = vendor.filter(|v| !v.parts.is_empty()) {
+            col = col.push(
+                text(
+                    vs.parts
+                        .iter()
+                        .map(crate::vendor::BatteryPart::render)
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                )
+                .size(12)
+                .color(GREY),
             );
         }
         let audio_active = snap.audio_active();
@@ -813,6 +831,209 @@ impl Hud {
         if let Some(vs) = vendor {
             col = col.push(self.modes(h, vs));
         }
+        col.into()
+    }
+
+    /// Every generic setting of the selected headset, grouped: toggles as
+    /// tiles, choices and levels as chip rows, the rest as plain lines.
+    fn settings_page(&self) -> Element<'_, Message> {
+        use crate::vendor::{SettingKind, SettingValue};
+        let Some(snap) = &self.shared.snap else {
+            return text("collecting…").size(18).color(GREY).into();
+        };
+        let Some(h) = snap
+            .headsets
+            .iter()
+            .find(|h| Some(&h.address) == self.selected.as_ref())
+            .or(snap.headsets.first())
+        else {
+            return text("no paired headsets").size(18).color(GREY).into();
+        };
+        let Some(vs) = self.shared.vendor.get(&h.address) else {
+            let why = if !h.connected {
+                "connect it first"
+            } else if h.control.is_some() {
+                "control channel not open yet"
+            } else {
+                "no supported control protocol"
+            };
+            return column![
+                text(h.label()).size(26).font(light()),
+                text(format!("no vendor settings · {why}"))
+                    .size(14)
+                    .color(GREY),
+            ]
+            .spacing(8)
+            .into();
+        };
+        if vs.settings.is_empty() {
+            return column![
+                text(h.label()).size(26).font(light()),
+                text("everything this headset offers is on the devices page")
+                    .size(14)
+                    .color(GREY),
+            ]
+            .spacing(8)
+            .into();
+        }
+        let addr = h.address.clone();
+        let set = |key: &str, value: String| -> Message {
+            Message::Act(Msg::Vendor {
+                address: addr.clone(),
+                cmd: VendorCommand::Set {
+                    key: key.to_string(),
+                    value,
+                },
+            })
+        };
+        let mut col = Column::new().spacing(12);
+        col = col.push(
+            row![
+                text(h.label()).size(26).font(light()),
+                space().width(Length::Fill),
+                text(&vs.product).size(12).color(GREY),
+            ]
+            .align_y(iced::Alignment::End),
+        );
+        let mut groups: Vec<&str> = Vec::new();
+        for s in &vs.settings {
+            if !groups.contains(&s.group.as_str()) {
+                groups.push(&s.group);
+            }
+        }
+        for g in groups {
+            let mut section = Column::new().spacing(6);
+            section = section.push(text(g.to_uppercase()).size(11).color(GREY));
+            let mut tiles: Vec<Element<'_, Message>> = Vec::new();
+            let mut rows: Vec<Element<'_, Message>> = Vec::new();
+            for s in vs.settings.iter().filter(|s| s.group == g) {
+                match &s.kind {
+                    SettingKind::Toggle => {
+                        let on = s.as_bool();
+                        let state = match (on, &s.note) {
+                            (Some(true), _) => "on".to_string(),
+                            (Some(false), _) => "off".to_string(),
+                            (None, _) => s.display(),
+                        };
+                        let next = crate::vendor::onoff(!on.unwrap_or(false)).to_string();
+                        tiles.push(tile(
+                            &s.label,
+                            state,
+                            on.unwrap_or(false),
+                            (!self.busy && s.writable).then(|| set(&s.key, next.clone())),
+                        ));
+                    }
+                    SettingKind::Choice { options } => {
+                        let current = match &s.value {
+                            SettingValue::Text(v) => Some(v.as_str()),
+                            _ => None,
+                        };
+                        let mut chips = row![].spacing(4);
+                        for o in options {
+                            let active = current == Some(o.value.as_str());
+                            chips = chips.push(
+                                button(text(&o.label).size(13))
+                                    .padding([8, 12])
+                                    .style(tile_style(active))
+                                    .on_press_maybe(
+                                        (!self.busy && !active && s.writable)
+                                            .then(|| set(&s.key, o.value.clone())),
+                                    ),
+                            );
+                        }
+                        rows.push(
+                            column![text(&s.label).size(13).color(GREY), chips.wrap()]
+                                .spacing(4)
+                                .into(),
+                        );
+                    }
+                    SettingKind::Range { min, max } => {
+                        let current = match s.value {
+                            SettingValue::Int(v) => v,
+                            _ => i64::MIN,
+                        };
+                        let steps = crate::tray::range_steps(*min, *max);
+                        let nearest = steps
+                            .iter()
+                            .copied()
+                            .min_by_key(|x| (x - current).abs())
+                            .unwrap_or(current);
+                        let mut chips = row![].spacing(4);
+                        for v in steps {
+                            let active = v == nearest;
+                            chips = chips.push(
+                                button(text(v.to_string()).size(13))
+                                    .padding([8, 10])
+                                    .style(tile_style(active))
+                                    .on_press_maybe(
+                                        (!self.busy && !active && s.writable)
+                                            .then(|| set(&s.key, v.to_string())),
+                                    ),
+                            );
+                        }
+                        rows.push(
+                            column![
+                                text(format!("{} · {}", s.label, s.display()))
+                                    .size(13)
+                                    .color(GREY),
+                                chips.wrap()
+                            ]
+                            .spacing(4)
+                            .into(),
+                        );
+                    }
+                    SettingKind::Flags { options } => {
+                        let on: Vec<String> = match &s.value {
+                            SettingValue::List(l) => l.clone(),
+                            _ => Vec::new(),
+                        };
+                        let mut chips = row![].spacing(4);
+                        for o in options {
+                            let active = on.contains(&o.value);
+                            let mut next: Vec<String> =
+                                on.iter().filter(|v| **v != o.value).cloned().collect();
+                            if !active {
+                                next.push(o.value.clone());
+                            }
+                            chips = chips.push(
+                                button(text(&o.label).size(13))
+                                    .padding([8, 12])
+                                    .style(tile_style(active))
+                                    .on_press_maybe(
+                                        (!self.busy && s.writable)
+                                            .then(|| set(&s.key, next.join(","))),
+                                    ),
+                            );
+                        }
+                        rows.push(
+                            column![text(&s.label).size(13).color(GREY), chips.wrap()]
+                                .spacing(4)
+                                .into(),
+                        );
+                    }
+                    SettingKind::Text | SettingKind::Info => {
+                        let mut line = format!("{}: {}", s.label, s.display());
+                        if let Some(n) = &s.note {
+                            line.push_str(" · ");
+                            line.push_str(n);
+                        }
+                        rows.push(text(line).size(13).color(GREY).into());
+                    }
+                }
+            }
+            if !tiles.is_empty() {
+                section = section.push(grid(tiles));
+            }
+            for r in rows {
+                section = section.push(r);
+            }
+            col = col.push(section);
+        }
+        col = col.push(
+            text("the cli takes the rest: btaudioctl set <device> <key> <value>")
+                .size(12)
+                .color(DIM),
+        );
         col.into()
     }
 

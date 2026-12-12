@@ -2,7 +2,9 @@
 //! (ANC modes, EQ, sidetone, ...). One trait, one implementation per
 //! protocol family, detected from the BlueZ device record.
 
+pub mod aap;
 pub mod bose;
+pub mod l2cap;
 pub mod rfcomm;
 
 use crate::bluez;
@@ -12,12 +14,15 @@ use serde::Serialize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum VendorKind {
     Bose,
+    /// Apple Accessory Protocol: AirPods, Beats and other Apple-made headsets.
+    Aap,
 }
 
 impl VendorKind {
     pub fn label(self) -> &'static str {
         match self {
             VendorKind::Bose => "Bose",
+            VendorKind::Aap => "Apple",
         }
     }
 }
@@ -25,13 +30,12 @@ impl VendorKind {
 /// Which adapter, if any, can talk to this device.
 pub fn detect(dev: &bluez::Device) -> Option<VendorKind> {
     let (vendor, _) = dev.vendor_product()?;
-    if vendor == bose::VENDOR_ID
-        && dev
-            .uuids
-            .iter()
-            .any(|u| u.eq_ignore_ascii_case(bose::BMAP_UUID))
-    {
+    let has = |uuid: &str| dev.uuids.iter().any(|u| u.eq_ignore_ascii_case(uuid));
+    if vendor == bose::VENDOR_ID && has(bose::BMAP_UUID) {
         return Some(VendorKind::Bose);
+    }
+    if vendor == aap::VENDOR_ID && aap::UUIDS.iter().any(|u| has(u)) {
+        return Some(VendorKind::Aap);
     }
     None
 }
@@ -53,6 +57,137 @@ pub fn open(
                 }
             }
             Ok(Box::new(bose::connect(address)?))
+        }
+        VendorKind::Aap => Ok(Box::new(aap::connect(address)?)),
+    }
+}
+
+/// One option of a choice or flag setting: the value the CLI takes and the
+/// label the menus show.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Choice {
+    pub value: String,
+    pub label: String,
+}
+
+impl Choice {
+    pub fn new(value: &str, label: &str) -> Self {
+        Choice {
+            value: value.into(),
+            label: label.into(),
+        }
+    }
+}
+
+/// How a generic setting is edited.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SettingKind {
+    /// on / off.
+    Toggle,
+    /// Exactly one of the options.
+    Choice { options: Vec<Choice> },
+    /// A number in `min..=max`.
+    Range { min: i64, max: i64 },
+    /// Any subset of the options (comma separated on the CLI).
+    Flags { options: Vec<Choice> },
+    /// Free text (a device name).
+    Text,
+    /// Shown, never written.
+    Info,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum SettingValue {
+    Bool(bool),
+    Int(i64),
+    Text(String),
+    List(Vec<String>),
+}
+
+/// A setting the adapter exposes by name instead of through a typed field:
+/// the long tail of knobs a vendor has that no other vendor shares. The
+/// menus and the HUD draw these from the list; the CLI sets them with
+/// `btaudioctl set <device> <key> <value>`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Setting {
+    pub key: String,
+    pub label: String,
+    /// Menu section ("Noise control", "Controls", ...).
+    pub group: String,
+    pub kind: SettingKind,
+    pub value: SettingValue,
+    pub writable: bool,
+    /// Why it cannot be changed, or what is uncertain about it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl Setting {
+    pub fn as_bool(&self) -> Option<bool> {
+        match self.value {
+            SettingValue::Bool(b) => Some(b),
+            _ => None,
+        }
+    }
+    /// The value as the menus show it: option labels for choices, on/off
+    /// for toggles, the raw text otherwise.
+    pub fn display(&self) -> String {
+        match (&self.kind, &self.value) {
+            (_, SettingValue::Bool(b)) => onoff(*b).to_string(),
+            (SettingKind::Choice { options }, SettingValue::Text(v)) => options
+                .iter()
+                .find(|o| &o.value == v)
+                .map(|o| o.label.clone())
+                .unwrap_or_else(|| v.clone()),
+            (SettingKind::Flags { options }, SettingValue::List(vs)) => {
+                let labels: Vec<&str> = options
+                    .iter()
+                    .filter(|o| vs.contains(&o.value))
+                    .map(|o| o.label.as_str())
+                    .collect();
+                if labels.is_empty() {
+                    "none".into()
+                } else {
+                    labels.join(", ")
+                }
+            }
+            (_, SettingValue::Int(i)) => i.to_string(),
+            (_, SettingValue::Text(t)) => t.clone(),
+            (_, SettingValue::List(vs)) => vs.join(", "),
+        }
+    }
+    /// What the CLI accepts for this setting, for error messages and help.
+    pub fn accepts(&self) -> String {
+        match &self.kind {
+            SettingKind::Toggle => "on or off".into(),
+            SettingKind::Choice { options } | SettingKind::Flags { options } => options
+                .iter()
+                .map(|o| o.value.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            SettingKind::Range { min, max } => format!("{min}..={max}"),
+            SettingKind::Text => "text".into(),
+            SettingKind::Info => "read-only".into(),
+        }
+    }
+}
+
+/// Charge of one part of a headset (left bud, right bud, case).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BatteryPart {
+    pub name: String,
+    pub level: u8,
+    pub charging: bool,
+}
+
+impl BatteryPart {
+    pub fn render(&self) -> String {
+        if self.charging {
+            format!("{} {}% charging", self.name, self.level)
+        } else {
+            format!("{} {}%", self.name, self.level)
         }
     }
 }
@@ -108,6 +243,12 @@ pub struct VendorStatus {
     pub multipoint: Option<bool>,
     pub auto_pause: Option<bool>,
     pub eq: Vec<(String, i8)>,
+    /// Per-part charge when the device reports it (earbuds and their case).
+    #[serde(default)]
+    pub parts: Vec<BatteryPart>,
+    /// Everything else the device exposes, by name. See [`Setting`].
+    #[serde(default)]
+    pub settings: Vec<Setting>,
 }
 
 impl VendorStatus {
@@ -127,7 +268,18 @@ impl VendorStatus {
         let mut o = String::new();
         let _ = writeln!(o, "{:<14} {}", "product", self.product);
         let _ = writeln!(o, "{:<14} {}", "firmware", self.firmware);
-        if let Some(b) = self.battery {
+        if !self.parts.is_empty() {
+            let _ = writeln!(
+                o,
+                "{:<14} {}",
+                "battery",
+                self.parts
+                    .iter()
+                    .map(BatteryPart::render)
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            );
+        } else if let Some(b) = self.battery {
             let _ = writeln!(o, "{:<14} {b}%", "battery");
         }
         let _ = writeln!(
@@ -184,7 +336,32 @@ impl VendorStatus {
                     .join(", ")
             );
         }
+        let mut group = "";
+        for s in &self.settings {
+            if s.group != group {
+                group = &s.group;
+                let _ = writeln!(o, "\n[{group}]");
+            }
+            let mut line = format!("  {:<24} {:<22} {}", s.key, s.display(), s.label);
+            if !s.writable {
+                line.push_str("  (read-only)");
+            }
+            if let Some(n) = &s.note {
+                let _ = write!(line, "  — {n}");
+            }
+            let _ = writeln!(o, "{line}");
+        }
+        if !self.settings.is_empty() {
+            let _ = writeln!(
+                o,
+                "\nchange one with: btaudioctl set <device> <key> <value>"
+            );
+        }
         o
+    }
+
+    pub fn setting(&self, key: &str) -> Option<&Setting> {
+        self.settings.iter().find(|s| s.key == key)
     }
 
     pub fn summary(&self) -> String {
@@ -224,11 +401,18 @@ pub enum VendorCommand {
         mid: i8,
         treble: i8,
     },
+    /// A generic setting by key; the value is spelled as the CLI takes it
+    /// (`on`, an option value, a number, comma-separated flags, text).
+    Set {
+        key: String,
+        value: String,
+    },
 }
 
 impl VendorCommand {
     pub fn describe(&self) -> String {
         match self {
+            VendorCommand::Set { key, value } => format!("{key} {value}"),
             VendorCommand::SetMode(i) => format!("mode {i}"),
             VendorCommand::SetCnc(l) => format!("noise cancelling level {l}"),
             VendorCommand::SetSpatial(s) => format!("spatial {}", spatial_name(*s)),

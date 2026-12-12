@@ -129,6 +129,13 @@ enum Cmd {
     Spatial { device: String, mode: String },
     /// Sidetone (hearing your own voice on calls): off, low, medium, high.
     Sidetone { device: String, level: String },
+    /// Set any other vendor setting by key (`btaudioctl vendor <device>` lists
+    /// them with their current values). Without a value, shows what the key takes.
+    Set {
+        device: String,
+        key: String,
+        value: Option<String>,
+    },
     /// Toggle a switch: wind, anc, multipoint or autopause.
     Toggle {
         device: String,
@@ -661,6 +668,33 @@ async fn async_main(cli: Cli) -> Result<()> {
             let desc = cmd.describe();
             with_vendor(&device, move |s| s.apply(&cmd)).await?;
             println!("{desc}");
+        }
+        Cmd::Set { device, key, value } => {
+            let Some(value) = value else {
+                let st = with_vendor(&device, |s| s.status()).await?;
+                let s = st
+                    .setting(&key)
+                    .with_context(|| format!("{} reports no setting '{key}'", st.product))?;
+                println!("{}: {}", s.label, s.display());
+                println!("takes: {}", s.accepts());
+                if let Some(n) = &s.note {
+                    println!("note: {n}");
+                }
+                return Ok(());
+            };
+            let cmd = vendor::VendorCommand::Set {
+                key: key.clone(),
+                value,
+            };
+            let st = with_vendor(&device, move |s| {
+                s.apply(&cmd)?;
+                s.status()
+            })
+            .await?;
+            match st.setting(&key) {
+                Some(s) => println!("{}: {}", s.label, s.display()),
+                None => println!("{key} set"),
+            }
         }
         Cmd::Eq {
             device,

@@ -797,11 +797,14 @@ impl<T: Transport> VendorControl for BoseDevice<T> {
             multipoint: self.multipoint().ok(),
             auto_pause: self.auto_pause().ok(),
             eq: self.eq().unwrap_or_default(),
+            parts: Vec::new(),
+            settings: Vec::new(),
         })
     }
 
     fn apply(&mut self, cmd: &VendorCommand) -> Result<()> {
         match *cmd {
+            VendorCommand::Set { ref key, .. } => bail!("Bose headsets have no setting '{key}'"),
             VendorCommand::SetMode(i) => self.set_mode(i),
             VendorCommand::SetCnc(l) => self.set_cnc(l),
             VendorCommand::SetSpatial(s) => self.update_audio_settings(|a| a.spatial = s),

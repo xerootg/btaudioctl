@@ -1,0 +1,969 @@
+diff --git a/profiles/audio/a2dp.c b/profiles/audio/a2dp.c
+index f610ab3..71791fc 100644
+--- a/profiles/audio/a2dp.c
++++ b/profiles/audio/a2dp.c
+@@ -20,6 +20,9 @@
+ #include <stdio.h>
+ #include <errno.h>
+ #include <limits.h>
++#include <fcntl.h>
++#include <sys/stat.h>
++#include <unistd.h>
+ 
+ #include <dbus/dbus.h>
+ #include <glib.h>
+@@ -54,6 +57,7 @@
+ #include "a2dp.h"
+ #include "a2dp-codecs.h"
+ #include "media.h"
++#include "transport.h"
+ 
+ /* The duration that streams without users are allowed to stay in
+  * STREAMING state. */
+@@ -107,7 +111,14 @@ struct a2dp_setup {
+ 	avdtp_set_configuration_cb setconf_cb;
+ 	GSList *seps;
+ 	GSList *caps;
++	GSList *prev_caps;
++	struct a2dp_sep *prev_sep;
++	struct a2dp_remote_sep *prev_rsep;
++	gboolean revert;
++	gboolean reverted;
++	int revert_errno;
+ 	gboolean reconfigure;
++	gboolean switching;
+ 	gboolean start;
+ 	GSList *cb;
+ 	GIOChannel *io;
+@@ -293,6 +304,7 @@ static void setup_free(struct a2dp_setup *s)
+ 		avdtp_unref(s->session);
+ 	g_slist_free_full(s->cb, g_free);
+ 	g_slist_free_full(s->caps, g_free);
++	g_slist_free_full(s->prev_caps, g_free);
+ 	g_free(s->err);
+ 	g_free(s);
+ }
+@@ -413,6 +425,9 @@ static gboolean finalize_config(gpointer data)
+ 	GSList *l;
+ 	struct avdtp_stream *stream = s->err ? NULL : s->stream;
+ 
++	s->switching = FALSE;
++	s->reconfigure = FALSE;
++
+ 	for (l = s->cb; l != NULL; ) {
+ 		struct a2dp_setup_cb *cb = l->data;
+ 
+@@ -429,6 +444,106 @@ static gboolean finalize_config(gpointer data)
+ 	return FALSE;
+ }
+ 
++static int a2dp_apply_config(struct a2dp_setup *setup,
++					struct a2dp_sep *sep,
++					struct a2dp_remote_sep *rsep,
++					GSList *caps)
++{
++	int err;
++
++	if (!setup->session || !sep || !sep->lsep || !rsep) {
++		error("Unable to apply configuration: invalid endpoint");
++		return -EINVAL;
++	}
++
++	err = avdtp_set_configuration(setup->session, rsep->sep, sep->lsep,
++					caps, &setup->stream);
++	if (err < 0)
++		error("avdtp_set_configuration: %s", strerror(-err));
++
++	return err;
++}
++
++static void a2dp_revert_failed(struct a2dp_setup *setup)
++{
++	setup->revert = FALSE;
++
++	error("Unable to restore previous configuration: %s",
++						strerror(-setup->revert_errno));
++
++	if (!setup->err)
++		setup_error_init(setup, AVDTP_ERRNO,
++						-setup->revert_errno);
++
++	finalize_config(setup);
++}
++
++static gboolean a2dp_revert_apply(gpointer data)
++{
++	struct a2dp_setup *setup = data;
++	int err;
++
++	err = a2dp_apply_config(setup, setup->prev_sep, setup->prev_rsep,
++							setup->prev_caps);
++	if (err < 0)
++		a2dp_revert_failed(setup);
++	else
++		info("Restored previous configuration");
++
++	setup_unref(setup);
++
++	return FALSE;
++}
++
++static void a2dp_revert(struct a2dp_setup *setup, int err)
++{
++	int ret;
++
++	if (setup->revert)
++		return;
++
++	setup->revert_errno = err;
++
++	if (!setup->session || !setup->prev_caps || !setup->prev_sep ||
++							!setup->prev_rsep) {
++		error("No previous configuration to restore");
++
++		if (setup->stream && avdtp_has_stream(setup->session,
++						setup->stream))
++			avdtp_abort(setup->session, setup->stream);
++
++		goto failed;
++	}
++
++	setup->revert = TRUE;
++
++	if (setup->stream && avdtp_has_stream(setup->session, setup->stream) &&
++			avdtp_stream_get_state(setup->stream) !=
++							AVDTP_STATE_IDLE) {
++		ret = avdtp_abort(setup->session, setup->stream);
++		if (ret < 0) {
++			error("avdtp_abort: %s", strerror(-ret));
++			goto failed;
++		}
++
++		return;
++	}
++
++	if (a2dp_apply_config(setup, setup->prev_sep, setup->prev_rsep,
++						setup->prev_caps) < 0)
++		goto failed;
++
++	return;
++
++failed:
++	setup->revert = FALSE;
++
++	if (!setup->err)
++		setup_error_init(setup, AVDTP_ERRNO, -err);
++
++	finalize_config(setup);
++}
++
+ static gboolean finalize_resume(gpointer data)
+ {
+ 	struct a2dp_setup *s = data;
+@@ -665,6 +780,10 @@ static void a2dp_stream_destroy(struct a2dp_sep *sep,
+ 		a2dp_stream_free(astream);
+ }
+ 
++/* The stream that is running, recorded when it starts, so the run-time
++ * reconfigure does not have to guess the AVDTP session. */
++static struct avdtp_stream *last_stream;
++
+ static void stream_state_changed(struct avdtp_stream *stream,
+ 					avdtp_state_t old_state,
+ 					avdtp_state_t new_state,
+@@ -675,6 +794,13 @@ static void stream_state_changed(struct avdtp_stream *stream,
+ 	struct a2dp_stream *a2dp_stream;
+ 	struct btd_device *dev = NULL;
+ 
++	if (new_state == AVDTP_STATE_STREAMING)
++		last_stream = stream;
++	else if (stream == last_stream &&
++			(new_state == AVDTP_STATE_IDLE ||
++				new_state == AVDTP_STATE_ABORTING))
++		last_stream = NULL;
++
+ 	if (new_state == AVDTP_STATE_OPEN) {
+ 		struct a2dp_setup *setup;
+ 		int err;
+@@ -938,11 +1064,24 @@ static gboolean endpoint_getcap_ind(struct avdtp *session,
+ 
+ static void endpoint_open_cb(struct a2dp_setup *setup, uint8_t error_code)
+ {
+-	int err = error_to_errno(setup->err);
++	int err;
++
++	/* A rollback replays the previous configuration; the error kept in
++	 * setup->err belongs to the failed attempt, not to the rollback.
++	 */
++	if (setup->revert)
++		err = 0;
++	else
++		err = error_to_errno(setup->err);
+ 
+ 	if (error_code != 0) {
+-		setup->stream = NULL;
+-		finalize_setup_errno(setup, -EPERM, finalize_config, NULL);
++		if (setup->revert) {
++			a2dp_revert_failed(setup);
++			goto done;
++		}
++
++		setup_error_init(setup, AVDTP_MEDIA_CODEC, error_code);
++		a2dp_revert(setup, -EPERM);
+ 		goto done;
+ 	}
+ 
+@@ -952,6 +1091,11 @@ static void endpoint_open_cb(struct a2dp_setup *setup, uint8_t error_code)
+ 	if (err == 0)
+ 		goto done;
+ 
++	if (setup->revert) {
++		a2dp_revert_failed(setup);
++		goto done;
++	}
++
+ 	error("avdtp_open %s (%d)", strerror(-err), -err);
+ 	setup->stream = NULL;
+ 	finalize_setup_errno(setup, err, finalize_config, NULL);
+@@ -1093,12 +1237,21 @@ static void setconf_cfm(struct avdtp *session, struct avdtp_local_sep *sep,
+ 
+ 	if (err) {
+ 		if (setup) {
+-			setup_ref(setup);
++			int posix_err = error_to_errno(err);
++
+ 			setup_error_set(setup, err);
+ 			invalidate_remote_cache(setup, err);
+-			finalize_config(setup);
+-			setup_error_set(setup, NULL);
+-			setup_unref(setup);
++
++			if (setup->revert) {
++				a2dp_revert_failed(setup);
++				return;
++			}
++
++			/* The stream was rejected: release what is left
++			 * of it and put the previous configuration back.
++			 */
++			setup->stream = NULL;
++			a2dp_revert(setup, posix_err);
+ 		}
+ 
+ 		return;
+@@ -1297,6 +1450,25 @@ static void open_cfm(struct avdtp *session, struct avdtp_local_sep *sep,
+ 	if (setup->reconfigure)
+ 		setup->reconfigure = FALSE;
+ 
++	if (setup->revert) {
++		if (err) {
++			error("avdtp_open: %s", avdtp_strerror(err));
++			a2dp_revert_failed(setup);
++			return;
++		}
++
++		setup->revert = FALSE;
++		setup->reverted = TRUE;
++		info("Restored previous configuration");
++
++		if (!setup->err)
++			setup_error_init(setup, AVDTP_ERRNO,
++						-setup->revert_errno);
++
++		finalize_config(setup);
++		return;
++	}
++
+ 	if (err) {
+ 		setup->stream = NULL;
+ 		setup_error_set(setup, err);
+@@ -1560,19 +1732,18 @@ static gboolean a2dp_reconfigure(gpointer data)
+ 		goto failed;
+ 	}
+ 
+-	posix_err = avdtp_set_configuration(setup->session, setup->rsep->sep,
+-						sep->lsep,
+-						setup->caps,
+-						&setup->stream);
+-	if (posix_err < 0) {
+-		error("avdtp_set_configuration: %s", strerror(-posix_err));
++	posix_err = a2dp_apply_config(setup, sep, setup->rsep, setup->caps);
++	if (posix_err < 0)
+ 		goto failed;
+-	}
+ 
+ 	return FALSE;
+ 
+ failed:
+-	finalize_setup_errno(setup, posix_err, finalize_config, NULL);
++	if (setup->revert)
++		a2dp_revert_failed(setup);
++	else
++		a2dp_revert(setup, posix_err);
++
+ 	return FALSE;
+ }
+ 
+@@ -1617,7 +1788,9 @@ static void close_cfm(struct avdtp *session, struct avdtp_local_sep *sep,
+ 		return;
+ 
+ 	if (err) {
+-		setup->stream = NULL;
++		/* The stream is still configured; leave it in place so the
++		 * previous codec remains usable.
++		 */
+ 		setup_error_set(setup, err);
+ 		finalize_config(setup);
+ 		return;
+@@ -1670,6 +1843,21 @@ static void abort_cfm(struct avdtp *session, struct avdtp_local_sep *sep,
+ 	if (!setup)
+ 		return;
+ 
++	if (setup->revert) {
++		if (err) {
++			a2dp_revert_failed(setup);
++			return;
++		}
++
++		setup_ref(setup);
++		if (g_idle_add(a2dp_revert_apply, setup) > 0)
++			return;
++
++		setup_unref(setup);
++		a2dp_revert_failed(setup);
++		return;
++	}
++
+ 	if (setup_reconfigure(setup))
+ 		return;
+ 
+@@ -1957,6 +2145,33 @@ static void caps_add_codec(GSList **l, uint8_t codec, uint8_t *caps,
+ 	g_free(cap);
+ }
+ 
++static void a2dp_reconfig_save(struct a2dp_setup *setup,
++					struct a2dp_sep *sep,
++					struct a2dp_remote_sep *rsep,
++					struct avdtp_stream *stream)
++{
++	struct avdtp_service_capability *cap;
++	struct avdtp_media_codec_capability *codec;
++
++	g_slist_free_full(setup->prev_caps, g_free);
++	setup->prev_caps = NULL;
++	setup->prev_sep = sep;
++	setup->prev_rsep = rsep;
++	setup->revert = FALSE;
++	setup->reverted = FALSE;
++
++	cap = avdtp_stream_get_codec(stream);
++	if (!cap)
++		return;
++
++	if (cap->length < sizeof(*codec))
++		return;
++
++	codec = (struct avdtp_media_codec_capability *) cap->data;
++	caps_add_codec(&setup->prev_caps, sep->codec, codec->data,
++					cap->length - sizeof(*codec));
++}
++
+ struct client {
+ 	const char *sender;
+ 	const char *path;
+@@ -2020,19 +2235,66 @@ static int parse_properties(DBusMessageIter *props, uint8_t **caps, int *size)
+ 	return -EINVAL;
+ }
+ 
++struct reconfig_data {
++	DBusMessage *msg;
++	struct a2dp_setup *setup;
++};
++
++static const char *a2dp_config_error_name(uint8_t code)
++{
++	size_t i;
++
++	for (i = 0; i < ARRAY_SIZE(config_errors); i++)
++		if (config_errors[i].error_code == code)
++			return config_errors[i].error_name;
++
++	return NULL;
++}
++
+ static void reconfig_cb(struct avdtp *session, struct a2dp_sep *sep,
+ 			struct avdtp_stream *stream, int err, void *user_data)
+ {
+-	DBusMessage *msg = user_data;
++	struct reconfig_data *data = user_data;
++	struct a2dp_setup *setup = data->setup;
++	DBusMessage *msg = data->msg;
++
++	if (err) {
++		const char *name = NULL;
++		char *error_name;
++		char *text;
++
++		if (setup->err && avdtp_error_category(setup->err) ==
++						AVDTP_MEDIA_CODEC)
++			name = a2dp_config_error_name(
++					avdtp_error_error_code(setup->err));
++
++		if (name)
++			error_name = g_strdup_printf("%s.A2DP.%s",
++							ERROR_INTERFACE, name);
++		else
++			error_name = g_strdup(ERROR_INTERFACE ".Failed");
++
++		if (setup->reverted)
++			text = g_strdup_printf("Configuration failed: %s; "
++					"previous configuration restored",
++					strerror(-err));
++		else
++			text = g_strdup_printf("Configuration failed: %s",
++							strerror(-err));
+ 
+-	if (err)
+ 		g_dbus_send_message(btd_get_dbus_connection(),
+-					btd_error_failed(msg, strerror(-err)));
+-	else
++				g_dbus_create_error(msg, error_name,
++							"%s", text));
++
++		g_free(text);
++		g_free(error_name);
++	} else {
+ 		g_dbus_send_reply(btd_get_dbus_connection(), msg,
+-					DBUS_TYPE_INVALID);
++							DBUS_TYPE_INVALID);
++	}
+ 
+ 	dbus_message_unref(msg);
++	g_free(data);
+ }
+ 
+ static int a2dp_reconfig(struct a2dp_channel *chan, const char *sender,
+@@ -2042,6 +2304,7 @@ static int a2dp_reconfig(struct a2dp_channel *chan, const char *sender,
+ 	struct a2dp_setup *setup;
+ 	struct a2dp_stream *stream;
+ 	struct a2dp_setup_cb *cb_data;
++	struct reconfig_data *data;
+ 	GSList *l;
+ 	int err;
+ 
+@@ -2053,11 +2316,25 @@ static int a2dp_reconfig(struct a2dp_channel *chan, const char *sender,
+ 		return -ENOMEM;
+ 
+ 	cb_data = setup_cb_add(setup);
++	data = g_new0(struct reconfig_data, 1);
++	data->msg = user_data;
++	data->setup = setup;
+ 	cb_data->config_cb = reconfig_cb;
+-	cb_data->user_data = user_data;
++	cb_data->user_data = data;
++
++	/* PipeWire rate limits its calls, but a second caller must not
++	 * queue another Close/Abort while one is still in flight.
++	 */
++	if (setup->switching || setup->reconfigure || setup->id ||
++				setup->revert) {
++		error("Reconfiguration already in progress");
++		err = -EBUSY;
++		goto fail;
++	}
+ 
+ 	setup->sep = lsep;
+ 	setup->rsep = rsep;
++	setup->reverted = FALSE;
+ 
+ 	g_slist_free_full(setup->caps, g_free);
+ 	setup->caps = NULL;
+@@ -2071,6 +2348,7 @@ static int a2dp_reconfig(struct a2dp_channel *chan, const char *sender,
+ 	/* Check for existing stream and close it */
+ 	for (; l; l = g_slist_next(l)) {
+ 		struct a2dp_sep *tmp = l->data;
++		avdtp_state_t state;
+ 
+ 		/* Attempt to reconfigure if a stream already exists */
+ 		stream = queue_find(tmp->streams, match_stream_session,
+@@ -2087,8 +2365,34 @@ static int a2dp_reconfig(struct a2dp_channel *chan, const char *sender,
+ 			if (!avdtp_has_stream(chan->session, stream->stream))
+ 				continue;
+ 
+-			err = avdtp_close(chan->session, stream->stream, FALSE);
++			state = avdtp_stream_get_state(stream->stream);
++
++			if (state == AVDTP_STATE_CLOSING ||
++					state == AVDTP_STATE_ABORTING) {
++				error("Stream is already closing");
++				err = -EBUSY;
++				goto fail;
++			}
++
++			a2dp_reconfig_save(setup, tmp,
++					get_remote_sep(chan, stream->stream),
++					stream->stream);
++
++			err = avdtp_close(chan->session, stream->stream,
++								FALSE);
+ 			if (err < 0) {
++				/* The Close was not queued.  Abort only a
++				 * stream that was never opened; every other
++				 * case is a Close already in flight or a
++				 * stream we must not tear down.
++				 */
++				if (state != AVDTP_STATE_CONFIGURED) {
++					error("Unable to close stream: %s",
++							strerror(-err));
++					err = -EBUSY;
++					goto fail;
++				}
++
+ 				err = avdtp_abort(chan->session,
+ 							stream->stream);
+ 				if (err < 0) {
+@@ -2099,23 +2403,22 @@ static int a2dp_reconfig(struct a2dp_channel *chan, const char *sender,
+ 			}
+ 
+ 			setup->reconfigure = TRUE;
++			setup->switching = TRUE;
+ 
+ 			return 0;
+ 		}
+ 	}
+ 
+-	err = avdtp_set_configuration(setup->session, setup->rsep->sep,
+-						lsep->lsep,
+-						setup->caps,
+-						&setup->stream);
+-	if (err < 0) {
+-		error("avdtp_set_configuration: %s", strerror(-err));
++	err = a2dp_apply_config(setup, lsep, rsep, setup->caps);
++	if (err < 0)
+ 		goto fail;
+-	}
++
++	setup->switching = TRUE;
+ 
+ 	return 0;
+ 
+ fail:
++	g_free(data);
+ 	setup_cb_free(cb_data);
+ 	return err;
+ }
+@@ -2158,11 +2461,48 @@ static DBusMessage *set_configuration(DBusConnection *conn, DBusMessage *msg,
+ 	if (parse_properties(&props, &caps, &size) < 0)
+ 		return btd_error_invalid_args(msg);
+ 
++	if (lsep->codec == A2DP_CODEC_VENDOR) {
++		a2dp_vendor_codec_t *codec_caps;
++		a2dp_vendor_codec_t *local_caps;
++		uint8_t *local_data;
++		size_t local_size;
++
++		if (size < (int) sizeof(*codec_caps))
++			return btd_error_invalid_args_str(msg,
++					"Invalid vendor codec configuration");
++
++		codec_caps = (a2dp_vendor_codec_t *) caps;
++		local_size = lsep->endpoint->get_capabilities(lsep,
++							&local_data,
++							lsep->user_data);
++		local_caps = (a2dp_vendor_codec_t *) local_data;
++
++		if (local_size < sizeof(*local_caps) ||
++		    A2DP_GET_VENDOR_ID(*codec_caps) !=
++					A2DP_GET_VENDOR_ID(*local_caps) ||
++		    A2DP_GET_CODEC_ID(*codec_caps) !=
++					A2DP_GET_CODEC_ID(*local_caps))
++			return btd_error_invalid_args_str(msg,
++					"Vendor codec configuration does not "
++					"match the endpoint");
++	}
++
+ 	err = a2dp_reconfig(chan, sender, lsep, rsep, caps, size,
+ 					dbus_message_ref(msg));
+ 	if (err < 0) {
++		DBusMessage *reply;
++
++		if (err == -EINVAL)
++			reply = btd_error_invalid_args_str(msg,
++					"Invalid codec configuration");
++		else if (err == -EBUSY)
++			reply = btd_error_in_progress_str(msg,
++					"Reconfiguration already in progress");
++		else
++			reply = btd_error_failed(msg, strerror(-err));
++
+ 		dbus_message_unref(msg);
+-		return btd_error_failed(msg, strerror(-err));
++		return reply;
+ 	}
+ 
+ 	return NULL;
+@@ -2805,6 +3145,7 @@ static struct a2dp_server *a2dp_server_register(struct btd_adapter *adapter)
+ 
+ 	servers = g_slist_append(servers, server);
+ 
++
+ 	return server;
+ }
+ 
+diff --git a/profiles/audio/avdtp.c b/profiles/audio/avdtp.c
+index d475a54..9e185c3 100644
+--- a/profiles/audio/avdtp.c
++++ b/profiles/audio/avdtp.c
+@@ -364,6 +364,7 @@ struct avdtp_stream {
+ 	gboolean open_acp;	/* If we are in ACT role for Open */
+ 	gboolean close_int;	/* If we are in INT role for Close */
+ 	gboolean abort_int;	/* If we are in INT role for Abort */
++	gboolean abort_local;	/* Abort of a stream that was never opened */
+ 	unsigned int start_timer;	/* Wait START command timer */
+ 	gboolean delay_reporting;
+ 	uint16_t delay;		/* AVDTP 1.3 Delay Reporting feature */
+@@ -413,6 +414,10 @@ struct avdtp {
+ 
+ 	/* Attempt stream setup instead of disconnecting */
+ 	gboolean stream_setup;
++
++	/* Pending AVDTP RECONFIGURE request */
++	avdtp_reconfigure_cb_t reconfigure_cb;
++	void *reconfigure_user_data;
+ };
+ 
+ static GSList *state_callbacks = NULL;
+@@ -903,6 +908,24 @@ static void cleanup_queue(struct avdtp *session, struct avdtp_stream *stream)
+ 	}
+ }
+ 
++/* Tell the waiter that a run-time RECONFIGURE failed, so a rejected or
++ * unanswered request does not block the next attempt. */
++static void reconfigure_notify_error(struct avdtp *session,
++					struct avdtp_stream *stream,
++					struct avdtp_error *err)
++{
++	avdtp_reconfigure_cb_t cb = session->reconfigure_cb;
++	void *user_data = session->reconfigure_user_data;
++
++	if (!cb)
++		return;
++
++	session->reconfigure_cb = NULL;
++	session->reconfigure_user_data = NULL;
++
++	cb(session, stream, err, user_data);
++}
++
+ static void handle_unanswered_req(struct avdtp *session,
+ 						struct avdtp_stream *stream)
+ {
+@@ -927,6 +950,7 @@ static void handle_unanswered_req(struct avdtp *session,
+ 	switch (req->signal_id) {
+ 	case AVDTP_RECONFIGURE:
+ 		error("No reply to Reconfigure request");
++		reconfigure_notify_error(session, stream, &err);
+ 		if (lsep && lsep->cfm && lsep->cfm->reconfigure)
+ 			lsep->cfm->reconfigure(session, lsep, stream, &err,
+ 						lsep->user_data);
+@@ -2639,6 +2663,24 @@ static int cancel_request(struct avdtp *session, int err)
+ 		goto failed;
+ 	case AVDTP_ABORT:
+ 		error("Abort: %s (%d)", strerror(err), err);
++
++		/* The peer did not acknowledge the Abort.  For a stream that
++		 * was still CONFIGURED there is nothing to tear down on the
++		 * transport, so release it locally instead of declaring the
++		 * AVDTP session lost.
++		 */
++		if (err == ETIMEDOUT && stream && stream->abort_local) {
++			warn("Abort not acknowledged, releasing stream");
++			stream->abort_local = FALSE;
++
++			if (lsep && lsep->cfm && lsep->cfm->abort)
++				lsep->cfm->abort(session, lsep, stream, NULL,
++							lsep->user_data);
++
++			avdtp_stream_set_state(stream, AVDTP_STATE_IDLE);
++			goto done;
++		}
++
+ 		goto failed;
+ 	}
+ 
+@@ -2882,6 +2924,18 @@ static gboolean avdtp_reconfigure_resp(struct avdtp *session,
+ 					struct avdtp_stream *stream,
+ 					struct avdtp_single_header *resp, int size)
+ {
++	if (session->reconfigure_cb) {
++		avdtp_reconfigure_cb_t cb = session->reconfigure_cb;
++		void *user_data = session->reconfigure_user_data;
++
++		session->reconfigure_cb = NULL;
++		session->reconfigure_user_data = NULL;
++
++		DBG("RECONFIGURE accepted");
++
++		cb(session, stream, NULL, user_data);
++	}
++
+ 	return TRUE;
+ }
+ 
+@@ -3138,6 +3192,7 @@ static gboolean avdtp_parse_rej(struct avdtp *session,
+ 			return FALSE;
+ 		error("RECONFIGURE request rejected: %s (%d)",
+ 				avdtp_strerror(&err), err.err.error_code);
++		reconfigure_notify_error(session, stream, &err);
+ 		if (sep && sep->cfm && sep->cfm->reconfigure)
+ 			sep->cfm->reconfigure(session, sep, stream, &err,
+ 						sep->user_data);
+@@ -3197,6 +3252,30 @@ static gboolean avdtp_parse_rej(struct avdtp *session,
+ 	}
+ }
+ 
++struct avdtp *avdtp_stream_get_session(struct avdtp_stream *stream)
++{
++	if (!stream)
++		return NULL;
++
++	return stream->session;
++}
++
++GSList *avdtp_stream_get_caps(struct avdtp_stream *stream)
++{
++	if (!stream)
++		return NULL;
++
++	return stream->caps;
++}
++
++struct avdtp_local_sep *avdtp_stream_get_lsep(struct avdtp_stream *stream)
++{
++	if (!stream)
++		return NULL;
++
++	return stream->lsep;
++}
++
+ struct avdtp_service_capability *avdtp_stream_get_codec(
+ 						struct avdtp_stream *stream)
+ {
+@@ -3633,6 +3712,71 @@ int avdtp_set_configuration(struct avdtp *session,
+ 	return err;
+ }
+ 
++
++int avdtp_reconfigure(struct avdtp *session, struct avdtp_stream *stream,
++			GSList *caps, avdtp_reconfigure_cb_t cb,
++			void *user_data)
++{
++	struct setconf_req *req;
++	unsigned char *ptr;
++	int err, caps_len;
++	struct avdtp_service_capability *cap;
++	GSList *l;
++
++	if (session->state != AVDTP_SESSION_STATE_CONNECTED)
++		return -ENOTCONN;
++
++	if (!stream)
++		return -EINVAL;
++
++	if (stream->state != AVDTP_STATE_STREAMING &&
++					stream->state != AVDTP_STATE_OPEN)
++		return -EINVAL;
++
++	if (stream->session != session)
++		return -EINVAL;
++
++	for (l = caps, caps_len = 0; l != NULL; l = g_slist_next(l)) {
++		cap = l->data;
++		caps_len += cap->length + 2;
++	}
++
++	req = g_malloc0(sizeof(struct setconf_req) + caps_len);
++
++	req->int_seid = stream->lsep->info.seid;
++	req->acp_seid = stream->rseid;
++
++	for (l = caps, ptr = req->caps; l != NULL; l = g_slist_next(l)) {
++		cap = l->data;
++		memcpy(ptr, cap, cap->length + 2);
++		ptr += cap->length + 2;
++	}
++
++	DBG("%p: int_seid=%u, acp_seid=%u", session,
++			stream->lsep->info.seid, stream->rseid);
++
++	session->reconfigure_cb = cb;
++	session->reconfigure_user_data = user_data;
++
++	err = send_request(session, FALSE, stream, AVDTP_RECONFIGURE, req,
++				sizeof(struct setconf_req) + caps_len);
++
++	g_free(req);
++
++	if (err < 0) {
++		session->reconfigure_cb = NULL;
++		session->reconfigure_user_data = NULL;
++		return err;
++	}
++
++	/* Keep the new configuration for later requests/answers. */
++	g_slist_free_full(stream->caps, g_free);
++	stream->caps = NULL;
++	g_slist_foreach(caps, copy_capabilities, &stream->caps);
++
++	return 0;
++}
++
+ int avdtp_open(struct avdtp *session, struct avdtp_stream *stream)
+ {
+ 	struct seid_req req;
+@@ -3780,6 +3924,13 @@ int avdtp_abort(struct avdtp *session, struct avdtp_stream *stream)
+ 	if (stream->state == AVDTP_STATE_ABORTING)
+ 		return -EINVAL;
+ 
++	/* A stream that was never opened has no transport to release.  Keep
++	 * the session up if the peer does not answer the Abort: the local
++	 * stream can be released without a round trip.
++	 */
++	if (stream->state == AVDTP_STATE_CONFIGURED)
++		stream->abort_local = TRUE;
++
+ 	avdtp_stream_set_state(stream, AVDTP_STATE_ABORTING);
+ 
+ 	if (session->req && stream == session->req->stream)
+diff --git a/profiles/audio/avdtp.h b/profiles/audio/avdtp.h
+index 10c8f49..febe4e8 100644
+--- a/profiles/audio/avdtp.h
++++ b/profiles/audio/avdtp.h
+@@ -248,6 +248,10 @@ gboolean avdtp_stream_set_transport(struct avdtp_stream *stream, int fd,
+ gboolean avdtp_stream_get_transport(struct avdtp_stream *stream, int *sock,
+ 					uint16_t *imtu, uint16_t *omtu,
+ 					GSList **caps);
++struct avdtp *avdtp_stream_get_session(struct avdtp_stream *stream);
++struct avdtp_local_sep *avdtp_stream_get_lsep(struct avdtp_stream *stream);
++GSList *avdtp_stream_get_caps(struct avdtp_stream *stream);
++
+ struct avdtp_service_capability *avdtp_stream_get_codec(
+ 						struct avdtp_stream *stream);
+ gboolean avdtp_stream_has_capabilities(struct avdtp_stream *stream,
+@@ -271,6 +275,18 @@ int avdtp_get_configuration(struct avdtp *session,
+ 				struct avdtp_stream *stream);
+ 
+ int avdtp_open(struct avdtp *session, struct avdtp_stream *stream);
++
++/* Send AVDTP RECONFIGURE (0x05) carrying a new configuration, on an open
++ * stream, so the codec configuration can change without closing it (which is
++ * how a phone changes the aptX Adaptive sample rate). */
++typedef void (*avdtp_reconfigure_cb_t) (struct avdtp *session,
++					struct avdtp_stream *stream,
++					struct avdtp_error *err,
++					void *user_data);
++
++int avdtp_reconfigure(struct avdtp *session, struct avdtp_stream *stream,
++			GSList *caps, avdtp_reconfigure_cb_t cb,
++			void *user_data);
+ int avdtp_start(struct avdtp *session, struct avdtp_stream *stream);
+ int avdtp_suspend(struct avdtp *session, struct avdtp_stream *stream);
+ int avdtp_close(struct avdtp *session, struct avdtp_stream *stream,
+diff --git a/profiles/audio/media.c b/profiles/audio/media.c
+index a7a8575..ae144f1 100644
+--- a/profiles/audio/media.c
++++ b/profiles/audio/media.c
+@@ -516,14 +516,29 @@ static gboolean set_configuration(struct media_endpoint *endpoint,
+ 	DBusMessageIter iter;
+ 	struct media_transport *transport;
+ 	int8_t init_volume;
++	const char *remote_path;
+ 
+ 	transport = find_device_transport(endpoint, device);
+ 
+ 	if (transport != NULL)
+ 		return FALSE;
+ 
+-	transport = media_transport_create(device,
+-					a2dp_setup_remote_path(data->setup),
++	/* Without the remote SEP the transport would be created directly under
++	 * the device ("<device>/fdN" instead of "<remote sep>/fdN").  Audio
++	 * servers cannot attach such a transport, and it survives a profile
++	 * cycle, so the link stays silent for good.  This happens when the A2DP
++	 * profile is connected while the headset is still reconnecting: the
++	 * redundant connect fails with EBUSY and the stream that does get set up
++	 * has no remote SEP yet.  Fail the setup instead, so the next connect
++	 * attempt (wireplumber retries) builds a usable transport. */
++	remote_path = a2dp_setup_remote_path(data->setup);
++	if (remote_path == NULL) {
++		error("A2DP setup without a remote SEP, refusing to create a "
++			"transport that could never carry audio");
++		return FALSE;
++	}
++
++	transport = media_transport_create(device, remote_path,
+ 					configuration, size, endpoint, NULL);
+ 	if (transport == NULL)
+ 		return FALSE;
+diff --git a/profiles/audio/transport.c b/profiles/audio/transport.c
+index 08ca360..bd82bcd 100644
+--- a/profiles/audio/transport.c
++++ b/profiles/audio/transport.c
+@@ -2734,6 +2734,43 @@ void media_transport_update_delay(struct media_transport *transport,
+ #endif /* HAVE_A2DP */
+ }
+ 
++/* Publish a codec configuration that was negotiated on the running stream
++ * (AVDTP RECONFIGURE) so that observers - PipeWire's bluez5 sink - can bring
++ * the node up with the new configuration while the transport stays acquired. */
++void media_transport_update_configuration(struct btd_device *device,
++					const uint8_t *configuration,
++					size_t size)
++{
++	GSList *l;
++
++	if (!device || !configuration || !size)
++		return;
++
++	for (l = transports; l; l = g_slist_next(l)) {
++		struct media_transport *transport = l->data;
++
++		if (transport->device != device)
++			continue;
++
++		if (transport->size == (int) size &&
++				!memcmp(transport->configuration,
++					configuration, size))
++			return;
++
++		g_free(transport->configuration);
++		transport->configuration = util_memdup(configuration, size);
++		transport->size = size;
++
++		DBG("%s: configuration updated", transport->path);
++
++		g_dbus_emit_property_changed(btd_get_dbus_connection(),
++					transport->path,
++					MEDIA_TRANSPORT_INTERFACE,
++					"Configuration");
++		return;
++	}
++}
++
+ struct btd_device *media_transport_get_dev(struct media_transport *transport)
+ {
+ 	return transport->device;
+diff --git a/profiles/audio/transport.h b/profiles/audio/transport.h
+index 7c10728..124799e 100644
+--- a/profiles/audio/transport.h
++++ b/profiles/audio/transport.h
+@@ -25,6 +25,9 @@ int media_transport_get_volume(struct media_transport *transport,
+ 					int *volume);
+ void media_transport_update_delay(struct media_transport *transport,
+ 							uint16_t delay);
++void media_transport_update_configuration(struct btd_device *device,
++					const uint8_t *configuration,
++					size_t size);
+ void media_transport_update_volume(struct media_transport *transport,
+ 								int volume);
+ void transport_get_properties(struct media_transport *transport,

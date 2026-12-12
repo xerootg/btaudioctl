@@ -1,0 +1,21 @@
+pkgbase = btaudioctl
+	pkgdesc = Bluetooth audio headset manager for PipeWire + BlueZ: health checks, fixes, tray, codec and vendor controls
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/xerootg/btaudioctl
+	arch = x86_64
+	arch = aarch64
+	license = GPL-3.0-or-later
+	makedepends = cargo
+	depends = gcc-libs
+	depends = glibc
+	depends = pipewire
+	depends = wireplumber
+	depends = libpulse
+	depends = bluez
+	optdepends = pipewire-pulse: pactl talks to PipeWire through it
+	optdepends = libfdk-aac: AAC codec for PipeWire (package pipewire-audio builds it in)
+	source = btaudioctl-0.1.0.tar.gz::https://github.com/xerootg/btaudioctl/archive/refs/tags/v0.1.0.tar.gz
+	sha256sums = SKIP
+
+pkgname = btaudioctl

@@ -1,0 +1,101 @@
+diff --git a/spa/include/spa/param/bluetooth/audio.h b/spa/include/spa/param/bluetooth/audio.h
+index 34b45e2..1e835fe 100644
+--- a/spa/include/spa/param/bluetooth/audio.h
++++ b/spa/include/spa/param/bluetooth/audio.h
+@@ -48,6 +48,14 @@ enum spa_bluetooth_audio_codec {
+ 
+ 	/* ASHA */
+ 	SPA_BLUETOOTH_AUDIO_CODEC_G722 = 0x300,
++
++	/* aptX Adaptive (research; appended to keep existing values stable) */
++	SPA_BLUETOOTH_AUDIO_CODEC_APTX_ADAPTIVE = 0x301,
++	SPA_BLUETOOTH_AUDIO_CODEC_APTX_ADAPTIVE_LL = 0x302,
++	SPA_BLUETOOTH_AUDIO_CODEC_APTX_ADAPTIVE_HD = 0x303,
++	SPA_BLUETOOTH_AUDIO_CODEC_APTX_ADAPTIVE_HIRES =
++		SPA_BLUETOOTH_AUDIO_CODEC_APTX_ADAPTIVE_HD,
++	SPA_BLUETOOTH_AUDIO_CODEC_APTX_ADAPTIVE_ULTRA = 0x304,
+ };
+ 
+ /**
+diff --git a/spa/include/spa/param/bluetooth/type-info.h b/spa/include/spa/param/bluetooth/type-info.h
+index 7bf1da5..328e4c1 100644
+--- a/spa/include/spa/param/bluetooth/type-info.h
++++ b/spa/include/spa/param/bluetooth/type-info.h
+@@ -21,6 +21,12 @@ extern "C" {
+ 
+ static const struct spa_type_info spa_type_bluetooth_audio_codec[] = {
+ 	/* A2DP */
++	{ SPA_BLUETOOTH_AUDIO_CODEC_APTX_ADAPTIVE, SPA_TYPE_Int, SPA_TYPE_INFO_BLUETOOTH_AUDIO_CODEC_BASE "aptx_adaptive", NULL },
++	{ SPA_BLUETOOTH_AUDIO_CODEC_APTX_ADAPTIVE_LL, SPA_TYPE_Int, SPA_TYPE_INFO_BLUETOOTH_AUDIO_CODEC_BASE "aptx_adaptive_ll", NULL },
++	/* 0x303 needed a row here: the profile builder walks this table by codec id,
++	 * so without it the HQ profile could never be enumerated. */
++	{ SPA_BLUETOOTH_AUDIO_CODEC_APTX_ADAPTIVE_HIRES, SPA_TYPE_Int, SPA_TYPE_INFO_BLUETOOTH_AUDIO_CODEC_BASE "aptx_adaptive_hq", NULL },
++	{ SPA_BLUETOOTH_AUDIO_CODEC_APTX_ADAPTIVE_ULTRA, SPA_TYPE_Int, SPA_TYPE_INFO_BLUETOOTH_AUDIO_CODEC_BASE "aptx_adaptive_ultra", NULL },
+ 	{ SPA_BLUETOOTH_AUDIO_CODEC_SBC, SPA_TYPE_Int, SPA_TYPE_INFO_BLUETOOTH_AUDIO_CODEC_BASE "sbc", NULL },
+ 	{ SPA_BLUETOOTH_AUDIO_CODEC_SBC_XQ, SPA_TYPE_Int, SPA_TYPE_INFO_BLUETOOTH_AUDIO_CODEC_BASE "sbc_xq", NULL },
+ 	{ SPA_BLUETOOTH_AUDIO_CODEC_MPEG, SPA_TYPE_Int, SPA_TYPE_INFO_BLUETOOTH_AUDIO_CODEC_BASE "mpeg", NULL },
+diff --git a/spa/plugins/bluez5/bluez5-dbus.c b/spa/plugins/bluez5/bluez5-dbus.c
+index ec72048..8380691 100644
+--- a/spa/plugins/bluez5/bluez5-dbus.c
++++ b/spa/plugins/bluez5/bluez5-dbus.c
+@@ -738,6 +738,12 @@ static void bap_features_clear(struct bap_features *feat)
+ 
+ const struct spa_dict *get_device_codec_settings(struct spa_bt_device *device, bool bap)
+ {
++    /* Device settings for every codec kind, not just BAP: a codec needs to
++     * know which sink it is configuring (aptX Adaptive per-headset quirks).
++     * The BlueZ-initiated SelectConfiguration() path has no device context
++     * and keeps using the globals. */
++    if (!bap && device->settings != NULL)
++        return device->settings;
+     return bap ? device->settings : &device->monitor->global_settings;
+ }
+ 
+diff --git a/spa/plugins/bluez5/bluez5-device.c b/spa/plugins/bluez5/bluez5-device.c
+index fc659f6..995b046 100644
+--- a/spa/plugins/bluez5/bluez5-device.c
++++ b/spa/plugins/bluez5/bluez5-device.c
+@@ -3322,7 +3322,11 @@ filter_bluez_device_setting(struct impl *this, const struct spa_dict *dict)
+ 		; i++)
+ 	{
+ 		const struct spa_dict_item *it = &dict->items[i];
+-		if (it->key != NULL && strncmp(it->key, "bluez", 5) == 0 && it->value != NULL) {
++		/* Pass the device identity along with bluez settings so codecs can
++		 * inspect the address (aptX Adaptive per-headset quirks). */
++		if (it->key != NULL && it->value != NULL &&
++		    (strncmp(it->key, "bluez", 5) == 0 ||
++		     spa_streq(it->key, SPA_KEY_API_BLUEZ5_ADDRESS))) {
+ 			this->setting_items[n_items++] =
+ 				SPA_DICT_ITEM_INIT(strdup(it->key), strdup(it->value));
+ 		}
+diff --git a/spa/plugins/bluez5/codec-loader.c b/spa/plugins/bluez5/codec-loader.c
+index 68e6af7..76997d5 100644
+--- a/spa/plugins/bluez5/codec-loader.c
++++ b/spa/plugins/bluez5/codec-loader.c
+@@ -31,6 +31,9 @@ struct impl {
+ static int codec_order(const struct media_codec *c)
+ {
+ 	static const enum spa_bluetooth_audio_codec order[] = {
++		SPA_BLUETOOTH_AUDIO_CODEC_APTX_ADAPTIVE_LL,
++		SPA_BLUETOOTH_AUDIO_CODEC_APTX_ADAPTIVE,
++		SPA_BLUETOOTH_AUDIO_CODEC_APTX_ADAPTIVE_HD,
+ 		SPA_BLUETOOTH_AUDIO_CODEC_LC3,
+ 		SPA_BLUETOOTH_AUDIO_CODEC_LDAC,
+ 		SPA_BLUETOOTH_AUDIO_CODEC_APTX_HD,
+@@ -105,7 +108,7 @@ static int load_media_codecs_from(struct impl *impl, const char *factory_name, c
+ 	bluez5_codec_a2dp = iface;
+ 
+ 	if (bluez5_codec_a2dp->iface.version != SPA_VERSION_BLUEZ5_CODEC_MEDIA) {
+-		spa_log_warn(impl->log, "codec plugin %s has incompatible ABI version (%d != %d)",
++		spa_log_info(impl->log, "codec plugin %s has incompatible ABI version (%d != %d)",
+ 				factory_name, bluez5_codec_a2dp->iface.version, SPA_VERSION_BLUEZ5_CODEC_MEDIA);
+ 		res = -ENOENT;
+ 		goto fail;
+@@ -160,6 +163,7 @@ static int load_media_codecs_from(struct impl *impl, const char *factory_name, c
+ 		continue;
+ 	}
+ 
++	spa_log_info(impl->log, "codec plugin %s: %d codec(s) accepted", factory_name, n_codecs);
+ 	if (n_codecs > 0)
+ 		impl->handles[impl->n_handles++] = handle;
+ 	else

@@ -1,0 +1,854 @@
+//! StatusNotifierItem tray (Plasma native; GNOME with the AppIndicator
+//! extension). Shows each connected headset with battery, profile and codec,
+//! lets you switch profile or make it the default, and surfaces doctor
+//! findings with their fixes. Disruptive fixes are disabled while audio is
+//! playing.
+
+use crate::doctor::{self, Action, Finding, Severity};
+use crate::model::{Headset, Snapshot};
+use crate::vendor::{self, VendorCommand, VendorControl, VendorStatus};
+use crate::{bluez, pw, wp_config};
+use anyhow::Result;
+use ksni::TrayMethods;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+
+/// How often vendor settings are re-read when nothing changed them.
+const VENDOR_REFRESH: Duration = Duration::from_secs(30);
+
+enum Msg {
+    SetProfile {
+        card: String,
+        profile: String,
+    },
+    SetDefault {
+        sink: Option<String>,
+        source: Option<String>,
+    },
+    Reconnect {
+        address: String,
+    },
+    Apply(Action),
+    Vendor {
+        address: String,
+        cmd: VendorCommand,
+    },
+    /// Set a headset's aptX Adaptive timing override (None = follow default).
+    AptxTiming {
+        address: String,
+        timing: Option<wp_config::Timing>,
+    },
+    /// Restart WirePlumber and reconnect one headset so aptX settings take effect.
+    AptxApply {
+        address: String,
+    },
+    Refresh,
+    Quit,
+}
+
+struct State {
+    snap: Option<Snapshot>,
+    findings: Vec<Finding>,
+    /// Vendor settings per device address, when a control session is up.
+    vendor: HashMap<String, VendorStatus>,
+    /// aptX Adaptive plugin settings, when the user plugin is installed.
+    aptx: Option<wp_config::AptxConfig>,
+    busy: bool,
+    tx: UnboundedSender<Msg>,
+}
+
+impl State {
+    fn audio_active(&self) -> bool {
+        self.snap
+            .as_ref()
+            .map(|s| s.audio_active())
+            .unwrap_or(false)
+    }
+
+    fn headset_menu(&self, h: &Headset) -> ksni::MenuItem<Self> {
+        use ksni::menu::*;
+        let mut items: Vec<ksni::MenuItem<Self>> = Vec::new();
+        if let Some(card) = &h.card {
+            let profiles: Vec<pw::Profile> = card
+                .profiles
+                .iter()
+                .filter(|p| p.available != "no" && !p.is_off())
+                .cloned()
+                .collect();
+            let selected = card
+                .active
+                .as_ref()
+                .and_then(|a| profiles.iter().position(|p| p.name == a.name))
+                .unwrap_or(0);
+            let card_name = card.name.clone();
+            let names: Vec<String> = profiles.iter().map(|p| p.name.clone()).collect();
+            items.push(
+                RadioGroup {
+                    selected,
+                    select: Box::new(move |this: &mut Self, idx| {
+                        if let Some(p) = names.get(idx) {
+                            let _ = this.tx.send(Msg::SetProfile {
+                                card: card_name.clone(),
+                                profile: p.clone(),
+                            });
+                        }
+                    }),
+                    options: profiles
+                        .iter()
+                        .map(|p| RadioItem {
+                            label: profile_label(p),
+                            enabled: !self.busy,
+                            ..Default::default()
+                        })
+                        .collect(),
+                }
+                .into(),
+            );
+            items.push(MenuItem::Separator);
+        }
+        let (sink, source) = (h.sink_name(), h.source_name());
+        let is_default = h.is_default_sink && (h.source.is_none() || h.is_default_source);
+        items.push(
+            StandardItem {
+                label: if is_default {
+                    "Default output and input".into()
+                } else {
+                    "Make default output and input".into()
+                },
+                icon_name: "audio-volume-high".into(),
+                enabled: !is_default && (sink.is_some() || source.is_some()),
+                activate: Box::new(move |this: &mut Self| {
+                    let _ = this.tx.send(Msg::SetDefault {
+                        sink: sink.clone(),
+                        source: source.clone(),
+                    });
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        let addr = h.address.clone();
+        let active = self.audio_active();
+        items.push(
+            StandardItem {
+                label: if active {
+                    "Reconnect (disabled: audio active)".into()
+                } else {
+                    "Reconnect".into()
+                },
+                icon_name: "view-refresh".into(),
+                enabled: !active && !self.busy,
+                activate: Box::new(move |this: &mut Self| {
+                    let _ = this.tx.send(Msg::Reconnect {
+                        address: addr.clone(),
+                    });
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        if let Some(vs) = self.vendor.get(&h.address) {
+            items.push(MenuItem::Separator);
+            items.extend(self.vendor_items(&h.address, vs));
+        } else if h.control.is_some() {
+            items.push(MenuItem::Separator);
+            items.push(
+                StandardItem {
+                    label: format!(
+                        "{} controls: connecting…",
+                        h.control.map(|k| k.label()).unwrap_or("Vendor")
+                    ),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        if let Some(cfg) = &self.aptx {
+            if h.remote_codecs.iter().any(|c| {
+                c.pw_name
+                    .as_deref()
+                    .is_some_and(|n| n.starts_with("aptx_adaptive"))
+            }) {
+                items.push(MenuItem::Separator);
+                items.extend(self.aptx_items(&h.address, cfg));
+            }
+        }
+        if !h.remote_codecs.is_empty() {
+            items.push(MenuItem::Separator);
+            items.push(
+                StandardItem {
+                    label: format!(
+                        "Codecs: {}",
+                        h.remote_codecs
+                            .iter()
+                            .map(|c| c.label.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        let mut label = format!("{}  —  {}", h.alias, h.short_status());
+        if let Some(vs) = self.vendor.get(&h.address) {
+            let s = vs.summary();
+            if !s.is_empty() {
+                label.push_str(" · ");
+                label.push_str(&s);
+            }
+        }
+        SubMenu {
+            label,
+            icon_name: "audio-headset".into(),
+            submenu: items,
+            ..Default::default()
+        }
+        .into()
+    }
+
+    /// aptX Adaptive knobs for one headset. The timing mode is the knob that
+    /// decides between sound and silence on a given firmware, so it is the
+    /// one in the menu; the rest are `btaudioctl aptx ...`.
+    fn aptx_items(&self, address: &str, cfg: &wp_config::AptxConfig) -> Vec<ksni::MenuItem<Self>> {
+        use ksni::menu::*;
+        use wp_config::Timing;
+        let options: Vec<(Option<Timing>, String)> = vec![
+            (
+                Some(Timing::Source),
+                "Source-timed (ST0, phone-style)".into(),
+            ),
+            (Some(Timing::Host), "Host-timed".into()),
+            (None, format!("Default ({})", cfg.default_timing().label())),
+        ];
+        let timings: Vec<Option<Timing>> = options.iter().map(|(t, _)| *t).collect();
+        let selected = match cfg.override_for(address) {
+            Some(Timing::Source) => 0,
+            Some(Timing::Host) => 1,
+            None => 2,
+        };
+        let addr = address.to_string();
+        let addr2 = address.to_string();
+        let active = self.audio_active();
+        let enabled = !self.busy;
+        vec![
+            SubMenu {
+                label: format!("aptX Adaptive timing: {}", cfg.timing_for(address).label()),
+                icon_name: "preferences-system".into(),
+                submenu: vec![RadioGroup {
+                    selected,
+                    select: Box::new(move |this: &mut Self, i| {
+                        let timing = timings.get(i).copied().unwrap_or(None);
+                        let _ = this.tx.send(Msg::AptxTiming {
+                            address: addr.clone(),
+                            timing,
+                        });
+                    }),
+                    options: options
+                        .iter()
+                        .map(|(_, l)| RadioItem {
+                            label: l.clone(),
+                            enabled,
+                            ..Default::default()
+                        })
+                        .collect(),
+                }
+                .into()],
+                ..Default::default()
+            }
+            .into(),
+            StandardItem {
+                label: if active {
+                    "Apply aptX settings (disabled: audio active)".into()
+                } else {
+                    "Apply aptX settings (restarts WirePlumber, reconnects)".into()
+                },
+                icon_name: "system-reboot".into(),
+                enabled: !active && enabled,
+                activate: Box::new(move |this: &mut Self| {
+                    let _ = this.tx.send(Msg::AptxApply {
+                        address: addr2.clone(),
+                    });
+                }),
+                ..Default::default()
+            }
+            .into(),
+        ]
+    }
+
+    fn vendor_items(&self, address: &str, vs: &VendorStatus) -> Vec<ksni::MenuItem<Self>> {
+        use ksni::menu::*;
+        let enabled = !self.busy;
+        let mut items: Vec<ksni::MenuItem<Self>> = Vec::new();
+        let send = |addr: String, cmd: VendorCommand| -> Box<dyn Fn(&mut Self) + Send> {
+            Box::new(move |this: &mut Self| {
+                let _ = this.tx.send(Msg::Vendor {
+                    address: addr.clone(),
+                    cmd: cmd.clone(),
+                });
+            })
+        };
+
+        if !vs.modes.is_empty() {
+            let idxs: Vec<u8> = vs.modes.iter().map(|m| m.idx).collect();
+            let addr = address.to_string();
+            items.push(
+                SubMenu {
+                    label: format!(
+                        "Mode: {}",
+                        vs.mode_name()
+                            .map(vendor::capitalize)
+                            .unwrap_or_else(|| "?".into())
+                    ),
+                    icon_name: "audio-headphones".into(),
+                    submenu: vec![RadioGroup {
+                        selected: vs
+                            .mode_idx
+                            .and_then(|i| idxs.iter().position(|x| *x == i))
+                            .unwrap_or(usize::MAX),
+                        select: Box::new(move |this: &mut Self, i| {
+                            if let Some(idx) = idxs.get(i) {
+                                let _ = this.tx.send(Msg::Vendor {
+                                    address: addr.clone(),
+                                    cmd: VendorCommand::SetMode(*idx),
+                                });
+                            }
+                        }),
+                        options: vs
+                            .modes
+                            .iter()
+                            .map(|m| RadioItem {
+                                label: if m.preset {
+                                    vendor::capitalize(&m.name)
+                                } else {
+                                    m.name.clone()
+                                },
+                                enabled,
+                                ..Default::default()
+                            })
+                            .collect(),
+                    }
+                    .into()],
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
+        if let Some(cnc) = vs.cnc {
+            let max = vs.cnc_max;
+            let addr = address.to_string();
+            items.push(
+                SubMenu {
+                    label: format!("Noise cancelling: {}/{max}", vs.anc_strength().unwrap_or(0)),
+                    icon_name: "audio-volume-muted".into(),
+                    submenu: vec![RadioGroup {
+                        selected: cnc.min(max) as usize,
+                        select: Box::new(move |this: &mut Self, i| {
+                            let _ = this.tx.send(Msg::Vendor {
+                                address: addr.clone(),
+                                cmd: VendorCommand::SetCnc(i as u8),
+                            });
+                        }),
+                        options: (0..=max)
+                            .map(|c| RadioItem {
+                                label: match c {
+                                    0 => format!("{max} (max)"),
+                                    c if c == max => "0 (ambient)".to_string(),
+                                    c => (max - c).to_string(),
+                                },
+                                enabled,
+                                ..Default::default()
+                            })
+                            .collect(),
+                    }
+                    .into()],
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
+        if let Some(sp) = vs.spatial {
+            let addr = address.to_string();
+            items.push(
+                SubMenu {
+                    label: format!("Spatial audio: {}", vendor::spatial_name(sp)),
+                    submenu: vec![RadioGroup {
+                        selected: sp.min(2) as usize,
+                        select: Box::new(move |this: &mut Self, i| {
+                            let _ = this.tx.send(Msg::Vendor {
+                                address: addr.clone(),
+                                cmd: VendorCommand::SetSpatial(i as u8),
+                            });
+                        }),
+                        options: ["Off", "Room", "Head tracked"]
+                            .iter()
+                            .map(|l| RadioItem {
+                                label: l.to_string(),
+                                enabled,
+                                ..Default::default()
+                            })
+                            .collect(),
+                    }
+                    .into()],
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
+        if let Some(st) = vs.sidetone {
+            let addr = address.to_string();
+            // menu order off, low, medium, high <-> device values 0, 3, 2, 1
+            let values = [0u8, 3, 2, 1];
+            items.push(
+                SubMenu {
+                    label: format!("Sidetone: {}", vendor::sidetone_name(st)),
+                    submenu: vec![RadioGroup {
+                        selected: values.iter().position(|v| *v == st).unwrap_or(0),
+                        select: Box::new(move |this: &mut Self, i| {
+                            let _ = this.tx.send(Msg::Vendor {
+                                address: addr.clone(),
+                                cmd: VendorCommand::SetSidetone(values[i.min(3)]),
+                            });
+                        }),
+                        options: ["Off", "Low", "Medium", "High"]
+                            .iter()
+                            .map(|l| RadioItem {
+                                label: l.to_string(),
+                                enabled,
+                                ..Default::default()
+                            })
+                            .collect(),
+                    }
+                    .into()],
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+
+        type Toggle = (&'static str, Option<bool>, fn(bool) -> VendorCommand);
+        let toggles: [Toggle; 4] = [
+            ("ANC enabled", vs.anc_on, VendorCommand::SetAnc),
+            ("Wind block", vs.wind_block, VendorCommand::SetWind),
+            ("Multipoint", vs.multipoint, VendorCommand::SetMultipoint),
+            (
+                "Auto-pause on removal",
+                vs.auto_pause,
+                VendorCommand::SetAutoPause,
+            ),
+        ];
+        for (label, value, mk) in toggles {
+            let Some(checked) = value else { continue };
+            items.push(
+                CheckmarkItem {
+                    label: label.into(),
+                    checked,
+                    enabled,
+                    activate: send(address.to_string(), mk(!checked)),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        if !vs.firmware.is_empty() {
+            items.push(
+                StandardItem {
+                    label: format!("Firmware {}", vs.firmware),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        items
+    }
+
+    fn finding_menu(&self, f: &Finding) -> ksni::MenuItem<Self> {
+        use ksni::menu::*;
+        let active = self.audio_active();
+        let mut items: Vec<ksni::MenuItem<Self>> = vec![StandardItem {
+            label: crate::model::truncate(&f.detail, 90),
+            enabled: false,
+            ..Default::default()
+        }
+        .into()];
+        for fix in &f.fixes {
+            let action = fix.action.clone();
+            let (label, enabled) = match &action {
+                Action::Manual { command } => (format!("Manual: {command}"), false),
+                a if a.disruptive() => (
+                    format!(
+                        "{}{}",
+                        fix.label,
+                        if active {
+                            " (disabled: audio active)"
+                        } else {
+                            " (drops audio)"
+                        }
+                    ),
+                    !active && !self.busy,
+                ),
+                _ => (fix.label.clone(), !self.busy),
+            };
+            items.push(
+                StandardItem {
+                    label,
+                    enabled,
+                    icon_name: "dialog-ok-apply".into(),
+                    activate: Box::new(move |this: &mut Self| {
+                        let _ = this.tx.send(Msg::Apply(action.clone()));
+                    }),
+                    ..Default::default()
+                }
+                .into(),
+            );
+        }
+        SubMenu {
+            label: format!("[{}] {}", f.severity.glyph(), f.summary),
+            icon_name: match f.severity {
+                Severity::Error => "dialog-error",
+                Severity::Warning => "dialog-warning",
+                Severity::Info => "dialog-information",
+            }
+            .into(),
+            submenu: items,
+            ..Default::default()
+        }
+        .into()
+    }
+}
+
+fn profile_label(p: &pw::Profile) -> String {
+    let kind = if p.is_a2dp() {
+        "Music"
+    } else if p.is_headset() {
+        "Call (mic)"
+    } else {
+        &p.name
+    };
+    match p.codec() {
+        Some(c) => format!("{kind} · {c}"),
+        None => kind.to_string(),
+    }
+}
+
+impl ksni::Tray for State {
+    /// Left-click opens the menu (ItemIsMenu); there is nothing else to show.
+    const MENU_ON_ACTIVATE: bool = true;
+
+    fn id(&self) -> String {
+        env!("CARGO_PKG_NAME").into()
+    }
+    fn title(&self) -> String {
+        "Bluetooth audio".into()
+    }
+    fn icon_name(&self) -> String {
+        match self
+            .snap
+            .as_ref()
+            .map(|s| s.connected().count())
+            .unwrap_or(0)
+        {
+            0 => "audio-headset-symbolic".into(),
+            _ => "audio-headset".into(),
+        }
+    }
+    fn status(&self) -> ksni::Status {
+        if self.findings.iter().any(|f| f.severity == Severity::Error) {
+            ksni::Status::NeedsAttention
+        } else {
+            ksni::Status::Active
+        }
+    }
+    fn tool_tip(&self) -> ksni::ToolTip {
+        let description = match &self.snap {
+            None => "collecting…".into(),
+            Some(s) => {
+                let mut lines: Vec<String> = s
+                    .connected()
+                    .map(|h| format!("{}: {}", h.alias, h.short_status()))
+                    .collect();
+                if lines.is_empty() {
+                    lines.push("no headset connected".into());
+                }
+                if !self.findings.is_empty() {
+                    lines.push(format!("{} issue(s)", self.findings.len()));
+                }
+                lines.join("\n")
+            }
+        };
+        ksni::ToolTip {
+            title: "btaudioctl".into(),
+            description,
+            ..Default::default()
+        }
+    }
+    fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+        use ksni::menu::*;
+        let mut items: Vec<ksni::MenuItem<Self>> = Vec::new();
+        match &self.snap {
+            None => items.push(
+                StandardItem {
+                    label: "Collecting…".into(),
+                    enabled: false,
+                    ..Default::default()
+                }
+                .into(),
+            ),
+            Some(s) => {
+                let mut any = false;
+                for h in s.connected() {
+                    any = true;
+                    items.push(self.headset_menu(h));
+                }
+                if !any {
+                    items.push(
+                        StandardItem {
+                            label: "No headset connected".into(),
+                            enabled: false,
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
+                if s.audio_active() {
+                    items.push(
+                        StandardItem {
+                            label: format!(
+                                "Playing: {}",
+                                crate::model::truncate(&s.active_streams_summary(), 60)
+                            ),
+                            icon_name: "media-playback-start".into(),
+                            enabled: false,
+                            ..Default::default()
+                        }
+                        .into(),
+                    );
+                }
+            }
+        }
+        if !self.findings.is_empty() {
+            items.push(MenuItem::Separator);
+            for f in &self.findings {
+                items.push(self.finding_menu(f));
+            }
+        }
+        items.push(MenuItem::Separator);
+        items.push(
+            StandardItem {
+                label: "Refresh".into(),
+                icon_name: "view-refresh".into(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.tx.send(Msg::Refresh);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items.push(
+            StandardItem {
+                label: "Quit".into(),
+                icon_name: "application-exit".into(),
+                activate: Box::new(|this: &mut Self| {
+                    let _ = this.tx.send(Msg::Quit);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        items
+    }
+}
+
+struct Loop {
+    handle: ksni::Handle<State>,
+    sessions: HashMap<String, Box<dyn VendorControl>>,
+    last_vendor: HashMap<String, Instant>,
+}
+
+impl Loop {
+    async fn refresh(&mut self, force_vendor: bool) {
+        let (snap, findings) = match Snapshot::capture().await {
+            Ok(s) => {
+                let f = doctor::run(&s);
+                (Some(s), f)
+            }
+            Err(e) => {
+                tracing::warn!("snapshot failed: {e:#}");
+                (None, Vec::new())
+            }
+        };
+        let targets: Vec<(String, vendor::VendorKind, Option<u16>)> = snap
+            .as_ref()
+            .map(|s| {
+                s.connected()
+                    .filter_map(|h| h.control.map(|k| (h.address.clone(), k, h.product_id())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // Drop sessions for devices that went away.
+        self.sessions
+            .retain(|a, _| targets.iter().any(|(t, _, _)| t == a));
+        let aptx = wp_config::AptxConfig::load().unwrap_or_default();
+        self.handle
+            .update(|t: &mut State| {
+                t.snap = snap;
+                t.findings = findings;
+                t.aptx = aptx;
+                t.vendor
+                    .retain(|a, _| targets.iter().any(|(t, _, _)| t == a));
+            })
+            .await;
+        for (address, kind, pid) in targets {
+            let due = self
+                .last_vendor
+                .get(&address)
+                .map(|t| t.elapsed() >= VENDOR_REFRESH)
+                .unwrap_or(true);
+            if !(force_vendor || due) {
+                continue;
+            }
+            match self.vendor_status(&address, kind, pid).await {
+                Ok(st) => {
+                    self.last_vendor.insert(address.clone(), Instant::now());
+                    self.handle
+                        .update(|t: &mut State| {
+                            t.vendor.insert(address.clone(), st);
+                        })
+                        .await;
+                }
+                Err(e) => {
+                    tracing::warn!("{} controls unavailable: {e:#}", kind.label());
+                    self.sessions.remove(&address);
+                    self.last_vendor.insert(address.clone(), Instant::now());
+                    self.handle
+                        .update(|t: &mut State| {
+                            t.vendor.remove(&address);
+                        })
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn session(
+        &mut self,
+        address: &str,
+        kind: vendor::VendorKind,
+        pid: Option<u16>,
+    ) -> Result<Box<dyn VendorControl>> {
+        if let Some(s) = self.sessions.remove(address) {
+            return Ok(s);
+        }
+        let addr = address.to_string();
+        tokio::task::spawn_blocking(move || vendor::open(kind, &addr, pid)).await?
+    }
+
+    async fn vendor_status(
+        &mut self,
+        address: &str,
+        kind: vendor::VendorKind,
+        pid: Option<u16>,
+    ) -> Result<VendorStatus> {
+        let mut s = self.session(address, kind, pid).await?;
+        let (s, r) = tokio::task::spawn_blocking(move || {
+            let r = s.status();
+            (s, r)
+        })
+        .await?;
+        if r.is_ok() {
+            self.sessions.insert(address.to_string(), s);
+        }
+        r
+    }
+
+    async fn vendor_apply(&mut self, address: &str, cmd: VendorCommand) -> Result<()> {
+        let (kind, pid) = {
+            // Look the device up again so the product id is right.
+            let snap = Snapshot::capture().await?;
+            let h = snap.find(address)?;
+            (
+                h.control
+                    .ok_or_else(|| anyhow::anyhow!("no control adapter"))?,
+                h.product_id(),
+            )
+        };
+        let mut s = self.session(address, kind, pid).await?;
+        let (s, r) = tokio::task::spawn_blocking(move || {
+            let r = s.apply(&cmd);
+            (s, r)
+        })
+        .await?;
+        if r.is_ok() {
+            self.sessions.insert(address.to_string(), s);
+        }
+        r
+    }
+}
+
+pub async fn run(interval_secs: u64) -> Result<()> {
+    let (tx, mut rx) = unbounded_channel();
+    let state = State {
+        snap: None,
+        aptx: None,
+        findings: Vec::new(),
+        vendor: HashMap::new(),
+        busy: false,
+        tx,
+    };
+    let handle = state.spawn().await?;
+    let mut lp = Loop {
+        handle,
+        sessions: HashMap::new(),
+        last_vendor: HashMap::new(),
+    };
+    lp.refresh(true).await;
+    let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs.max(1)));
+    loop {
+        tokio::select! {
+            _ = ticker.tick() => lp.refresh(false).await,
+            Some(msg) = rx.recv() => {
+                lp.handle.update(|t: &mut State| t.busy = true).await;
+                let mut force_vendor = false;
+                let result: Result<()> = match msg {
+                    Msg::SetProfile { card, profile } => pw::set_card_profile(&card, &profile).await,
+                    Msg::SetDefault { sink, source } => pw::set_defaults(sink.as_deref(), source.as_deref()).await,
+                    Msg::Reconnect { address } => bluez::reconnect(&address).await,
+                    Msg::Apply(action) => doctor::apply_action(&action).await,
+                    Msg::Vendor { address, cmd } => {
+                        force_vendor = true;
+                        lp.vendor_apply(&address, cmd).await
+                    }
+                    Msg::AptxTiming { address, timing } => async {
+                        let mut cfg = wp_config::AptxConfig::load()?.unwrap_or_default();
+                        cfg.set_override(&address, timing);
+                        cfg.save().await
+                    }
+                    .await,
+                    Msg::AptxApply { address } => async {
+                        doctor::apply_action(&Action::RestartWirePlumber).await?;
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        bluez::reconnect(&address).await
+                    }
+                    .await,
+                    Msg::Refresh => { force_vendor = true; Ok(()) }
+                    Msg::Quit => break,
+                };
+                if let Err(e) = result {
+                    tracing::error!("action failed: {e:#}");
+                }
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                lp.refresh(force_vendor).await;
+                lp.handle.update(|t: &mut State| t.busy = false).await;
+            }
+        }
+    }
+    lp.handle.shutdown().await;
+    Ok(())
+}

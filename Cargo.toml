@@ -1,0 +1,62 @@
+[package]
+name = "btaudioctl"
+version = "0.1.0"
+edition = "2021"
+description = "Bluetooth audio headset manager for Linux: health checks, fixes, tray and vendor controls"
+license = "GPL-3.0-or-later"
+rust-version = "1.80"
+repository = "https://github.com/xerootg/btaudioctl"
+readme = "README.md"
+keywords = ["bluetooth", "pipewire", "headset", "audio", "a2dp"]
+categories = ["command-line-utilities", "multimedia::audio"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "sync"] }
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy"] }
+ksni = { version = "0.3", default-features = false, features = ["tokio"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+regex = "1"
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# `cargo deb` (https://crates.io/crates/cargo-deb) builds the Ubuntu/Debian
+# package from this table; .github/workflows/release.yml runs it on every tag.
+[package.metadata.deb]
+maintainer = "xerootg <4009802+xerootg@users.noreply.github.com>"
+copyright = "2026 btaudioctl contributors"
+license-file = ["LICENSE", "0"]
+section = "sound"
+priority = "optional"
+depends = "$auto, pipewire-bin, pulseaudio-utils, bluez"
+recommends = "wireplumber, pipewire-pulse"
+suggests = "libspa-0.2-modules-extra"
+extended-description = """\
+One place to see your Bluetooth headsets, catch the ways the PipeWire/BlueZ
+stack silently breaks (missing call profile, narrowband calls, orphaned
+streams, excluded codecs), fix them without interrupting audio, switch
+profiles and codecs, and change vendor settings (Bose BMAP today) from the
+command line or a tray icon. Also ships the helper scripts for an optional
+aptX Adaptive codec plugin under /usr/share/btaudioctl/aptx-adaptive."""
+assets = [
+  ["target/release/btaudioctl", "usr/bin/", "755"],
+  ["contrib/btaudioctl-tray.service", "usr/lib/systemd/user/", "644"],
+  ["README.md", "usr/share/doc/btaudioctl/", "644"],
+  ["ARCHITECTURE.md", "usr/share/doc/btaudioctl/", "644"],
+  ["CHANGELOG.md", "usr/share/doc/btaudioctl/", "644"],
+  ["contrib/aptx-adaptive/README.md", "usr/share/btaudioctl/aptx-adaptive/", "644"],
+  ["contrib/aptx-adaptive/install-user-plugin.sh", "usr/share/btaudioctl/aptx-adaptive/", "755"],
+  ["contrib/aptx-adaptive/build-system-overlay.sh", "usr/share/btaudioctl/aptx-adaptive/", "755"],
+  ["contrib/aptx-adaptive/patches/*", "usr/share/btaudioctl/aptx-adaptive/patches/", "644"],
+]

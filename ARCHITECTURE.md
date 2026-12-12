@@ -1,0 +1,81 @@
+# Architecture
+
+```
+bluez.rs      BlueZ over the system D-Bus (zbus): devices, roles, battery, remote A2DP endpoints, transports
+pw.rs         PipeWire graph from `pw-dump` JSON: devices+profiles, nodes, ports, links, default metadata; actions via pactl/pw-metadata/pw-link
+wp_config.rs  WirePlumber config: effective `bluez5.codecs`, installed codec plugins, rewrite with backup
+model.rs      Snapshot = join of the above into one Headset per device + stream views; pure `build()` for tests
+doctor.rs     Checks over a Snapshot -> Findings with Fixes; Actions are data, applied by `apply_action`
+tray.rs       ksni StatusNotifierItem; sends messages to a tokio loop that applies actions and refreshes; keeps vendor sessions open
+vendor/       VendorControl trait + detect(); rfcomm.rs (AF_BLUETOOTH client socket via libc); bose.rs (BMAP)
+main.rs       clap CLI
+```
+
+## Why `pw-dump` rather than libpipewire
+
+Milestone 1 needs device params (EnumProfile/Profile), nodes, ports, links and
+metadata. `pw-dump` gives all of it as JSON in one call with no bindgen or
+clang in the build, and `pw-dump -m` can stream changes for the daemon later.
+Parsing is isolated in `pw::parse`, so a native backend is a drop-in.
+
+## Facts the checks rely on
+
+- `bluez5.codecs` in WirePlumber filters every codec, including HFP ones
+  (`cvsd`, `msbc`, `lc3_swb`). SBC, CVSD and LC3 are always enabled. A list
+  of only A2DP codecs removes the headset profile (PipeWire logs
+  "failed to get HFP codec N" and "failed to create transport").
+- When WirePlumber restarts while a headset stays connected, BlueZ unregisters
+  the A2DP endpoints and the device's remote SEPs disappear until the next
+  connect. The card then shows only headset profiles.
+- PipeWire 1.6 keeps one public `bluez_output.<addr>` / `bluez_input.<addr>`
+  node across profile switches, with `bluez_*_internal` nodes carrying the
+  negotiated codec in `api.bluez5.codec`.
+- Some apps (Firefox) create streams with `node.dont-reconnect`. When the
+  target node vanishes, WirePlumber will not move them; they sit idle with
+  ports but no links. `pw-metadata` retargeting does nothing for those, only
+  `pw-link` port by port does, and the app may then tear the stream down and
+  make a new one.
+- A running `Stream/Input/Audio` node means a call is up. Never restart
+  WirePlumber or reconnect the device then.
+- Codec plugins are found by file name in `SPA_PLUGIN_DIR` (first hit wins),
+  so a per-user `bluez5/libspa-codec-bluez5-aptx.so` shadows the system aptX
+  plugin; `wp_config::installed_codecs` walks the dirs in that order and sniffs
+  the file for `aptx_adaptive` because the name says nothing. A2DP card
+  profiles are enumerated by codec *id* from PipeWire's `type-info` table: a
+  codec whose id has no row (aptX Adaptive HQ, 0x303, on a stock 1.6 plugin)
+  can never appear as a profile, which is why the HQ layout needs the patched
+  system plugin (`APTX_HQ_MARKER`). The plugin's HQ/LL profiles report
+  `api.bluez5.codec` as `aptx_adaptive_hq` / `aptx_adaptive_ll` on the same
+  endpoint, hence `model::same_codec_family`.
+
+## Vendor adapters
+
+`vendor::detect` picks an adapter from the BlueZ record (vendor id in the
+modalias plus a service UUID). `vendor::open` returns a `Box<dyn VendorControl>`
+with blocking `status()` / `apply(&VendorCommand)`; callers run it under
+`spawn_blocking`. The tray keeps one session per device open and re-reads
+settings every 30 s or right after a command.
+
+- **Bose BMAP** (`vendor/bose.rs`): RFCOMM channel 2 (8/9 probed), 4-byte
+  header `[fblock, func, op, len]`. GET/SETGET/START need no auth; SET does
+  and is never used. Addresses and payload layouts come from bosectl and are
+  only verified for the QC Ultra 2 family (0x4082/0x4083); other Bose product
+  ids are refused with a clear message. The headset refuses a fresh RFCOMM
+  connect for ~1 s after the previous one closed, hence the retry loop.
+- **Sennheiser GAIA v3** (next): RFCOMM, Qualcomm GAIA framing, see
+  seg6/momentum. MOMENTUM 3 (2019) is older and needs a protocol capture.
+- **Apple AAP** (next): L2CAP PSM 0x1001, see LibrePods; needs BlueZ
+  `DeviceID = bluetooth:004C:...` for some features.
+
+## aptX Adaptive settings (`wp_config::AptxConfig`)
+
+The codec plugin is configured by environment variables of the WirePlumber
+user service. `AptxConfig` is the typed model of btaudioctl's one systemd
+drop-in per service (`aptx-adaptive.conf`, the same file the installer
+writes): an ordered `KEY=VALUE` list with accessors for the managed keys, so
+unknown keys survive a round trip. Writes are atomic (temp file + rename) and
+followed by `daemon-reload`; nothing restarts. Applying is the same two
+`doctor` actions (restart WirePlumber, reconnect) behind the same audio-active
+guard. The per-headset timing override uses the plugin's own
+`APTX_ADAPTIVE_SOURCE_TYPE_OVERRIDES` format; `APTX_ADAPTIVE_ST0` is handled
+as presence-only because the plugin reads it that way.

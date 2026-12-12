@@ -1,0 +1,19 @@
+[Unit]
+Description=btaudioctl tray (Bluetooth audio headset manager)
+PartOf=graphical-session.target
+After=graphical-session.target plasma-workspace.target
+Requisite=graphical-session.target
+
+[Service]
+Type=simple
+# Packaged installs put the binary in /usr/bin; `cargo install` puts it in
+# ~/.cargo/bin. ExecSearchPath lets one unit serve both.
+ExecSearchPath=%h/.cargo/bin:/usr/local/bin:/usr/bin
+ExecStart=btaudioctl tray --interval 5
+Restart=on-failure
+RestartSec=3
+Environment=RUST_LOG=warn
+Slice=background.slice
+
+[Install]
+WantedBy=graphical-session.target

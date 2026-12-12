@@ -1,0 +1,34 @@
+# Changelog
+
+All notable changes to btaudioctl are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [0.1.0] - 2026-12-11
+
+First release.
+
+### Added
+
+- `status`, `json`: joined BlueZ + PipeWire view of paired and connected
+  headsets (profile, codec, battery, streams).
+- `doctor`: health checks for the Bluetooth audio stack with safe and
+  disruptive fixes (`--fix`, `--allow-disruptive`, `--force`). Disruptive
+  fixes are held back while audio is playing.
+- `codecs`: which A2DP codecs a headset offers and which the host can use,
+  with distro-specific install hints.
+- `profile`, `default`, `reconnect`, `codec` (switch the A2DP codec in place).
+- `aptx`: typed control of the aptX Adaptive plugin settings (per-headset
+  transport timing, default timing, profile, start-low, headroom, drift log)
+  with `--apply`; the timing toggle is in the tray too.
+- Tray icon (StatusNotifierItem) with profile, codec and vendor controls, and
+  a systemd user unit to start it with the session.
+- Bose vendor controls over the BMAP RFCOMM channel: battery, listening
+  modes, ANC strength, spatial audio, sidetone, wind block, multipoint,
+  auto-pause, three-band EQ.
+- `contrib/aptx-adaptive`: optional aptX Adaptive stack built on
+  AKS-Logic/aptx-adaptive-linux, with a PipeWire 1.6 ABI patch, a no-sudo
+  user-plugin installer, and a rebuild script that produces exact-version
+  overlay packages for Ubuntu's PipeWire and BlueZ.
+
+[0.1.0]: https://github.com/xerootg/btaudioctl/releases/tag/v0.1.0

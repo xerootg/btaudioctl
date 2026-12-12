@@ -1,0 +1,149 @@
+# btaudioctl
+
+Bluetooth audio headset manager for Linux (PipeWire + BlueZ): one place to see
+your headsets, catch the ways the stack silently breaks, fix them, and
+(coming) tweak vendor settings the way the phone apps do.
+
+Apple, Microsoft and the headset vendors integrate the whole path from radio
+to app. On Linux that path is the kernel, BlueZ, PipeWire, WirePlumber, the
+desktop and each app's audio layer, with a config seam between each. Most
+"Bluetooth audio doesn't work" reports are one of a handful of failures at
+those seams. `btaudioctl doctor` recognises them and knows the fix.
+
+## What it does today
+
+```
+btaudioctl status              # connected headsets: battery, profile, codec, mic/music availability
+btaudioctl doctor              # health checks with explained causes and fixes
+btaudioctl doctor --fix        # apply fixes that cannot interrupt audio
+btaudioctl doctor --fix --allow-disruptive   # also restart WirePlumber / reconnect (refused mid-call)
+btaudioctl codecs <device>     # which A2DP codecs the headset offers and why you aren't using them
+btaudioctl profile <device> headset-head-unit   # switch music <-> call profile
+btaudioctl default <device>    # make it the default output and input
+btaudioctl reconnect <device>  # drop and re-establish the link (refused while audio plays)
+btaudioctl codec <device> aac  # switch the A2DP codec (no reconnect); without a name, list them
+btaudioctl tray                # StatusNotifierItem tray with all of the above
+```
+
+aptX Adaptive knobs (once the optional plugin below is installed; the timing
+mode is the one that decides between sound and silence on a given firmware):
+
+```
+btaudioctl aptx                               # show settings and each headset's effective timing
+btaudioctl aptx timing <device> host          # source | host | default, per headset
+btaudioctl aptx default-timing source         # for headsets without an override
+btaudioctl aptx mode ll                       # hq | ll;  start-low on|off;  headroom <dB>;  drift-log on|off
+btaudioctl aptx --apply                       # restart WirePlumber + reconnect so changes take effect
+```
+
+Vendor controls, the things the phone app does (Bose QC Ultra Headphones 2nd Gen today):
+
+```
+btaudioctl vendor <device>             # battery, mode, ANC, spatial, sidetone, EQ ...
+btaudioctl mode <device> aware         # quiet | aware | immersion | cinema | <custom profile>
+btaudioctl anc <device> 7              # noise cancelling strength 0 (ambient) .. 10 (max)
+btaudioctl spatial <device> head       # off | room | head
+btaudioctl sidetone <device> high      # off | low | medium | high
+btaudioctl toggle <device> wind on     # wind | anc | multipoint | autopause
+btaudioctl eq <device> 3 0 -2          # bass mid treble, -10..10
+```
+
+All of these are in the tray menu too, under the headset's entry. Left-click
+opens the menu.
+
+`<device>` is an address or any unique fragment of the name.
+
+### Checks
+
+| check | what it catches | fix |
+|---|---|---|
+| `hfp-missing` | headset has a mic role but PipeWire shows no headset profile; usually a `bluez5.codecs` list that forgot the call codecs | rewrite the list, restart WirePlumber, reconnect |
+| `hfp-narrowband` | calls stuck on CVSD although mSBC/LC3-SWB are installed but excluded | same |
+| `a2dp-missing` | music profile gone after WirePlumber restarted under a connected headset | reconnect |
+| `stream-orphaned` | an app's stream points at a device node that vanished; it plays into nothing | retarget via metadata, or link port-by-port for `dont-reconnect` streams |
+| `defaults` | the only connected headset is not the default device | set defaults |
+| `codec-not-installed` / `codec-disabled` | headset supports AAC/aptX/LDAC/aptX Adaptive but the plugin is missing or excluded | distro install hint / rewrite the list |
+| `aptx-*` | the optional aptX Adaptive stack is half installed (plugin without `SPA_PLUGIN_DIR`, HQ layout on a stock PipeWire, one overlay package without the other) | re-run the installer / install both overlays |
+
+Disruptive fixes are never applied while a stream is running unless you pass
+`--force`. Nobody wants to be kicked out of a meeting by a fixer.
+
+### aptX Adaptive
+
+PipeWire has no aptX Adaptive encoder, so a headset like the Bose QC Ultra
+falls back to AAC. `contrib/aptx-adaptive/` (installed packages: `/usr/share/btaudioctl/aptx-adaptive/`) builds the clean-room encoder from
+[aptx-adaptive-linux](https://github.com/AKS-Logic/aptx-adaptive-linux) as a
+per-user PipeWire plugin (no sudo; adaptive and low-latency profiles), and
+optionally two Ubuntu overlay packages for the HQ profile and link-safe profile
+switching. The overlays depend on the exact PipeWire/BlueZ package versions and
+divert the stock files, so an Ubuntu update holds them back or removes them
+instead of silently mixing versions; one script rebuilds them afterwards. See
+[contrib/aptx-adaptive/README.md](contrib/aptx-adaptive/README.md).
+
+## Install
+
+Ubuntu / Debian: the `.deb` from the [latest release](https://github.com/xerootg/btaudioctl/releases/latest).
+
+```sh
+sudo apt install ./btaudioctl_*_amd64.deb
+```
+
+Arch: the `.pkg.tar.zst` from the same release, or build it yourself from
+[`packaging/arch/PKGBUILD`](packaging/arch/PKGBUILD) (also published in the
+[xerootg/arch](https://github.com/xerootg/arch) `[custom]` pacman repository):
+
+```sh
+sudo pacman -U ./btaudioctl-*-x86_64.pkg.tar.zst
+```
+
+From source, any distro:
+
+```sh
+cargo install --path .
+```
+
+Then:
+
+```sh
+btaudioctl status
+systemctl --user enable --now btaudioctl-tray.service   # tray at login; packaged unit
+```
+
+For a `cargo install`, copy `contrib/btaudioctl-tray.service` to
+`~/.config/systemd/user/` first; the unit finds the binary in `~/.cargo/bin`
+or `/usr/bin`.
+
+Runtime needs: PipeWire with WirePlumber, `pw-dump`/`pw-link`/`pw-metadata`
+(pipewire-bin), `pactl` (pulseaudio-utils on Ubuntu, libpulse on Arch),
+BlueZ. No root.
+
+The tray uses the StatusNotifierItem protocol: native on Plasma, needs the
+AppIndicator extension on GNOME.
+
+## Design principles
+
+- **Own only your own files.** btaudioctl writes exactly the files it names
+  (`51-bluez-codecs.conf` under `wireplumber.conf.d`, the
+  `aptx-adaptive.conf` systemd drop-ins) through the stack's own mechanisms,
+  never another project's config, and every write is reversible.
+- **Never surprise the audio path.** Anything that drops audio is labelled
+  disruptive, held back while a stream runs, and done on request.
+- **Compatible, not a replacement.** PipeWire, WirePlumber and BlueZ keep
+  doing their jobs; btaudioctl adds the view, the diagnosis and the knobs the
+  desktop does not have. Where that means replacing a component (the aptX
+  Adaptive codec plugin), the replacement is packaged and upgrade-safe.
+
+## Roadmap
+
+1. Health checks, fixes, tray. Done.
+2. Vendor controls behind one trait. Bose BMAP done (QC Ultra 2 layout); next Sennheiser GAIA v3 and Apple AAP.
+3. Daemon with a D-Bus interface so the tray, the CLI and desktop shells share one state.
+4. Event-driven updates (`pw-dump -m`, BlueZ PropertiesChanged) instead of polling.
+
+## Design notes
+
+See [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).

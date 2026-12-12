@@ -1,0 +1,164 @@
+name: Release
+
+# Tag v<version> (matching Cargo.toml) to build the Ubuntu .deb and the Arch
+# package, create the GitHub release with both attached, and, when a
+# REGISTRY_TOKEN secret is present, open a pull request in the private pacman
+# registry (xerootg/arch) with the refreshed PKGBUILD.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  REGISTRY_REPO: xerootg/arch
+  REGISTRY_DIR: pkgbuilds/btaudioctl
+
+jobs:
+  version:
+    name: check tag against Cargo.toml
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          set -euo pipefail
+          crate=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          tag=${GITHUB_REF_NAME#v}
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "$tag" != "$crate" ]; then
+            echo "::error::tag v$tag does not match Cargo.toml version $crate"; exit 1
+          fi
+          echo "version=$crate" >> "$GITHUB_OUTPUT"
+
+  deb:
+    name: Ubuntu .deb
+    needs: version
+    # Oldest supported runner: the binary links only glibc, so building on the
+    # oldest glibc makes the one .deb install on every newer Ubuntu.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-deb --locked
+      - run: cargo build --release --locked
+      - run: cargo deb --no-build --locked
+      - run: |
+          cd target/debian && sha256sum *.deb > SHA256SUMS.deb && dpkg-deb --info *.deb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: |
+            target/debian/*.deb
+            target/debian/SHA256SUMS.deb
+
+  arch:
+    name: Arch package
+    needs: version
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - run: pacman -Syu --noconfirm --needed git rust pacman-contrib
+      - uses: actions/checkout@v4
+      - name: makepkg as an unprivileged user
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          useradd -m builder
+          chown -R builder "$GITHUB_WORKSPACE"
+          cd packaging/arch
+          # The checked-in sums may lag one release; recompute from the tag
+          # tarball this workflow is building.
+          su builder -c "sed -i 's/^pkgver=.*/pkgver=$VERSION/' PKGBUILD && updpkgsums && makepkg -sf --noconfirm && makepkg --printsrcinfo > .SRCINFO"
+          sha256sum ./*.pkg.tar.zst > SHA256SUMS.arch
+          ls -l
+      - uses: actions/upload-artifact@v4
+        with:
+          name: arch
+          path: |
+            packaging/arch/*.pkg.tar.zst
+            packaging/arch/SHA256SUMS.arch
+            packaging/arch/PKGBUILD
+            packaging/arch/.SRCINFO
+          include-hidden-files: true
+
+  release:
+    name: GitHub release
+    needs: [version, deb, arch]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Release notes from CHANGELOG.md
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          awk -v v="$VERSION" '
+            $0 ~ "^## \\[" v "\\]" { on=1; next }
+            on && /^## \[/ { exit }
+            on { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then echo "Release $VERSION" > notes.md; fi
+          {
+            echo
+            echo "### Install"
+            echo
+            echo '```sh'
+            echo "sudo apt install ./btaudioctl_${VERSION}-1_amd64.deb     # Ubuntu / Debian"
+            echo "sudo pacman -U ./btaudioctl-${VERSION}-1-x86_64.pkg.tar.zst   # Arch"
+            echo '```'
+          } >> notes.md
+          cat notes.md
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          cp dist/arch/PKGBUILD dist/arch/btaudioctl-PKGBUILD
+          cp dist/arch/.SRCINFO dist/arch/btaudioctl-SRCINFO
+          gh release create "v$VERSION" --title "btaudioctl $VERSION" --notes-file notes.md \
+            dist/deb/*.deb dist/deb/SHA256SUMS.deb \
+            dist/arch/*.pkg.tar.zst dist/arch/SHA256SUMS.arch \
+            dist/arch/btaudioctl-PKGBUILD dist/arch/btaudioctl-SRCINFO
+
+  registry:
+    name: pull request to the pacman registry
+    needs: [version, release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: arch
+          path: arch
+      - name: Open the PR (skipped without REGISTRY_TOKEN)
+        env:
+          GH_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::notice::REGISTRY_TOKEN not set; add a fine-grained PAT with contents+pull-requests write on $REGISTRY_REPO to automate the registry bump"
+            exit 0
+          fi
+          git config --global user.name "btaudioctl release"
+          git config --global user.email "noreply@github.com"
+          gh repo clone "$REGISTRY_REPO" registry -- --depth 1
+          cd registry
+          branch="bot/btaudioctl-$VERSION"
+          git checkout -b "$branch"
+          mkdir -p "$REGISTRY_DIR"
+          cp ../arch/PKGBUILD ../arch/.SRCINFO "$REGISTRY_DIR/"
+          git add "$REGISTRY_DIR"
+          git commit -m "btaudioctl $VERSION"
+          git push -u origin "$branch"
+          gh pr create --title "btaudioctl $VERSION" \
+            --body "Refreshed PKGBUILD/.SRCINFO from https://github.com/${GITHUB_REPOSITORY}/releases/tag/v$VERSION"

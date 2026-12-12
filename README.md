@@ -121,7 +121,9 @@ Arch: the `.pkg.tar.zst` from the same release, or build it yourself from
 sudo pacman -U ./btaudioctl-*-x86_64.pkg.tar.zst
 ```
 
-From source, any distro:
+From source, any distro (the HUD's keymap crate links libxkbcommon, so its
+headers must be present: `libxkbcommon-dev` on Debian/Ubuntu, `libxkbcommon`
+on Arch; `--no-default-features` needs nothing):
 
 ```sh
 cargo install --path .

@@ -16,6 +16,6 @@ pkgbase = btaudioctl
 	optdepends = pipewire-pulse: pactl talks to PipeWire through it
 	optdepends = libfdk-aac: AAC codec for PipeWire (package pipewire-audio builds it in)
 	source = btaudioctl-0.1.0.tar.gz::https://github.com/xerootg/btaudioctl/archive/refs/tags/v0.1.0.tar.gz
-	sha256sums = SKIP
+	sha256sums = 683f03abf54875ac2e9e03dd2f836572c742f49cf2b108888fbd91f584b93190
 
 pkgname = btaudioctl

@@ -26,7 +26,8 @@ btaudioctl tray                # StatusNotifierItem tray with all of the above
 ```
 
 aptX Adaptive knobs (once the optional plugin below is installed; the timing
-mode is the one that decides between sound and silence on a given firmware):
+mode is the one that decides between sound and silence on a given firmware,
+e.g. the QC Ultra 2nd Gen needs `host`):
 
 ```
 btaudioctl aptx                               # show settings and each headset's effective timing

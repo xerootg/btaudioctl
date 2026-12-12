@@ -41,9 +41,15 @@ From a packaged install the scripts live in `/usr/share/btaudioctl/aptx-adaptive
 
 ## If it negotiates but plays silence
 
-The transport timing mode is firmware-dependent (upstream's table: a QC Ultra gen 1 needs
-source-timed, an Audio-Technica needs host-timed; a QC Ultra gen 2 was silent source-timed in our
-first test). Switch it per headset and apply when nothing is playing:
+The transport timing mode is firmware-dependent. Known so far:
+
+| headset | source-timed (`APTX_ADAPTIVE_ST0`) | host-timed |
+|---|---|---|
+| Bose QuietComfort Ultra Headphones (gen 1, upstream's) | clean | link restarts |
+| Bose QuietComfort Ultra Headphones 2nd Gen | **silent** (negotiates, encoder runs, no sound) | clean, HQ at 427 kbps |
+| Audio-Technica ATH-TWX9MK2 (upstream community report) | static / popping | clean |
+
+The installer defaults to source-timed like upstream. Switch it and apply when nothing is playing:
 
 ```sh
 btaudioctl aptx timing <device> host     # or: source | default

@@ -5,6 +5,7 @@
 //! and a set of [`doctor`] checks that turn the snapshot into findings
 //! with concrete, categorised fixes.
 
+mod autoconnect;
 mod bluez;
 mod doctor;
 mod model;
@@ -50,6 +51,20 @@ enum Cmd {
     Profile { device: String, profile: String },
     /// Make a device the default output and input.
     Default { device: String },
+    /// Connect a paired device now (lifts an auto-connect block for this session).
+    Connect { device: String },
+    /// Disconnect a device (drops audio); re-blocks it if its auto-connect is off.
+    Disconnect {
+        device: String,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Whether a headset may connect on its own when it is in range: show, or set on | off.
+    /// Off refuses its connection attempts at the host (BlueZ `Blocked`) until you connect it yourself.
+    Autoconnect {
+        device: Option<String>,
+        state: Option<String>,
+    },
     /// Disconnect and reconnect a device (drops audio).
     Reconnect {
         device: String,
@@ -265,6 +280,76 @@ async fn main() -> Result<()> {
                 sink.unwrap_or_default(),
                 source.unwrap_or_default()
             );
+        }
+        Cmd::Connect { device } => {
+            let snap = model::Snapshot::capture().await?;
+            let hs = snap.find(&device)?;
+            if hs.connected {
+                println!("{} is already connected", hs.label());
+            } else {
+                autoconnect::connect(&hs.address).await?;
+                println!("connected {}", hs.label());
+            }
+        }
+        Cmd::Disconnect { device, force } => {
+            let snap = model::Snapshot::capture().await?;
+            let hs = snap.find(&device)?;
+            if snap.audio_active() && !force {
+                bail!(
+                    "audio is active ({}); disconnecting would drop it. Pass --force to do it anyway.",
+                    snap.active_streams_summary()
+                );
+            }
+            let prefs = autoconnect::Prefs::load()?;
+            autoconnect::disconnect(&prefs, &hs.address).await?;
+            println!(
+                "disconnected {}{}",
+                hs.label(),
+                if prefs.auto_connect(&hs.address) {
+                    ""
+                } else {
+                    " (blocked until you connect it again)"
+                }
+            );
+        }
+        Cmd::Autoconnect { device, state } => {
+            let mut snap = model::Snapshot::capture().await?;
+            let mut prefs = autoconnect::Prefs::load()?;
+            if let Some(device) = device {
+                let hs = snap.find(&device)?.clone();
+                if let Some(state) = state {
+                    prefs.set_auto_connect(&hs.address, parse_onoff(&state)?);
+                    prefs.save()?;
+                    snap.apply_prefs(&prefs);
+                    for d in autoconnect::reconcile(&snap).await? {
+                        println!(
+                            "{}: {}",
+                            d.label,
+                            if d.blocked { "blocked" } else { "unblocked" }
+                        );
+                    }
+                }
+                let on = prefs.auto_connect(&hs.address);
+                println!(
+                    "{}: auto-connect {}{}",
+                    hs.label(),
+                    if on { "on" } else { "off" },
+                    if !on && hs.connected {
+                        " (takes effect when it disconnects)"
+                    } else {
+                        ""
+                    }
+                );
+            } else {
+                for h in &snap.headsets {
+                    println!(
+                        "{:<28} auto-connect {}{}",
+                        h.label(),
+                        if h.auto_connect { "on" } else { "off" },
+                        if h.blocked { "  (blocked now)" } else { "" }
+                    );
+                }
+            }
         }
         Cmd::Reconnect { device, force } => {
             let snap = model::Snapshot::capture().await?;

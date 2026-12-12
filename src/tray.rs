@@ -7,7 +7,7 @@
 use crate::doctor::{self, Action, Finding, Severity};
 use crate::model::{Headset, Snapshot};
 use crate::vendor::{self, VendorCommand, VendorControl, VendorStatus};
-use crate::{bluez, pw, wp_config};
+use crate::{autoconnect, bluez, pw, wp_config};
 use anyhow::Result;
 use ksni::TrayMethods;
 use std::collections::HashMap;
@@ -28,6 +28,17 @@ enum Msg {
     },
     Reconnect {
         address: String,
+    },
+    Connect {
+        address: String,
+    },
+    Disconnect {
+        address: String,
+    },
+    /// Let the headset connect on its own when in range, or refuse it.
+    AutoConnect {
+        address: String,
+        on: bool,
     },
     Apply(Action),
     Vendor {
@@ -148,6 +159,59 @@ impl State {
                 activate: Box::new(move |this: &mut Self| {
                     let _ = this.tx.send(Msg::Reconnect {
                         address: addr.clone(),
+                    });
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        let addr = h.address.clone();
+        let connected = h.connected;
+        items.push(
+            StandardItem {
+                label: if !connected {
+                    "Connect".into()
+                } else if active {
+                    "Disconnect (disabled: audio active)".into()
+                } else {
+                    "Disconnect".into()
+                },
+                icon_name: if connected {
+                    "network-disconnect".into()
+                } else {
+                    "network-connect".into()
+                },
+                enabled: !self.busy && (!connected || !active),
+                activate: Box::new(move |this: &mut Self| {
+                    let _ = this.tx.send(if connected {
+                        Msg::Disconnect {
+                            address: addr.clone(),
+                        }
+                    } else {
+                        Msg::Connect {
+                            address: addr.clone(),
+                        }
+                    });
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+        let addr = h.address.clone();
+        let auto = h.auto_connect;
+        items.push(
+            CheckmarkItem {
+                label: if !auto && connected {
+                    "Auto-connect when in range (off after it disconnects)".into()
+                } else {
+                    "Auto-connect when in range".into()
+                },
+                checked: auto,
+                enabled: !self.busy,
+                activate: Box::new(move |this: &mut Self| {
+                    let _ = this.tx.send(Msg::AutoConnect {
+                        address: addr.clone(),
+                        on: !auto,
                     });
                 }),
                 ..Default::default()
@@ -741,6 +805,24 @@ impl Loop {
     async fn refresh(&mut self, force_vendor: bool) {
         let (snap, findings) = match Snapshot::capture().await {
             Ok(s) => {
+                // Keep BlueZ's Blocked flag in step with the auto-connect choices
+                // (re-block a headset the user connected by hand once it drops).
+                match autoconnect::reconcile(&s).await {
+                    Ok(changes) => {
+                        for d in changes {
+                            tracing::info!(
+                                "{}: {}",
+                                d.label,
+                                if d.blocked {
+                                    "blocked (auto-connect off)"
+                                } else {
+                                    "unblocked"
+                                }
+                            );
+                        }
+                    }
+                    Err(e) => tracing::warn!("auto-connect reconcile failed: {e:#}"),
+                }
                 let f = doctor::run(&s);
                 (Some(s), f)
             }
@@ -888,6 +970,23 @@ pub async fn run(interval_secs: u64) -> Result<()> {
                     Msg::SetProfile { card, profile } => pw::set_card_profile(&card, &profile).await,
                     Msg::SetDefault { sink, source } => pw::set_defaults(sink.as_deref(), source.as_deref()).await,
                     Msg::Reconnect { address } => bluez::reconnect(&address).await,
+                    Msg::Connect { address } => autoconnect::connect(&address).await,
+                    Msg::Disconnect { address } => async {
+                        let prefs = autoconnect::Prefs::load()?;
+                        autoconnect::disconnect(&prefs, &address).await
+                    }
+                    .await,
+                    Msg::AutoConnect { address, on } => async {
+                        let mut prefs = autoconnect::Prefs::load()?;
+                        prefs.set_auto_connect(&address, on);
+                        prefs.save()?;
+                        if let Ok(mut snap) = Snapshot::capture().await {
+                            snap.apply_prefs(&prefs);
+                            autoconnect::reconcile(&snap).await?;
+                        }
+                        Ok(())
+                    }
+                    .await,
                     Msg::Apply(action) => doctor::apply_action(&action).await,
                     Msg::Vendor { address, cmd } => {
                         force_vendor = true;

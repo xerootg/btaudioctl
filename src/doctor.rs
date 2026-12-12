@@ -50,6 +50,12 @@ pub enum Action {
     ReconnectDevice {
         address: String,
     },
+    /// Set BlueZ's `Blocked` on a device (the auto-connect switch; safe, nothing
+    /// connected is touched because the check only fires on disconnected devices).
+    BlockDevice {
+        address: String,
+        blocked: bool,
+    },
     /// Something only the user can do (needs root, or a judgement call).
     Manual {
         command: String,
@@ -99,8 +105,41 @@ pub fn run_with(snap: &Snapshot, aptx: &wp_config::AptxStack) -> Vec<Finding> {
     f.extend(check_defaults(snap));
     f.extend(check_codecs(snap));
     f.extend(check_aptx_stack(snap, aptx));
+    f.extend(check_autoconnect(snap));
     f.sort_by_key(|x| std::cmp::Reverse(x.severity));
     f
+}
+
+/// BlueZ's `Blocked` flag must follow the user's auto-connect choice, and the
+/// tray keeps it so; without the tray, this is where a stale block (or a
+/// missing one, after a hand connection ended) gets put right.
+fn check_autoconnect(snap: &Snapshot) -> Vec<Finding> {
+    crate::autoconnect::drift(snap)
+        .into_iter()
+        .filter(|d| !snap.headsets.iter().any(|h| h.address == d.address && h.connected))
+        .map(|d| Finding {
+            check: "autoconnect-drift",
+            severity: Severity::Info,
+            device: Some(d.address.clone()),
+            summary: if d.blocked {
+                format!("{}: auto-connect is off but BlueZ would still accept it", d.label)
+            } else {
+                format!("{}: auto-connect is on but BlueZ blocks it", d.label)
+            },
+            detail: "btaudioctl keeps org.bluez.Device1.Blocked in step with its auto-connect setting; the tray does this on every refresh.".into(),
+            fixes: vec![Fix {
+                label: if d.blocked {
+                    "block the device's connection attempts".into()
+                } else {
+                    "unblock the device".into()
+                },
+                action: Action::BlockDevice {
+                    address: d.address,
+                    blocked: d.blocked,
+                },
+            }],
+        })
+        .collect()
 }
 
 /// The optional aptX Adaptive stack (contrib/aptx-adaptive) has three parts
@@ -706,6 +745,7 @@ pub async fn apply_action(action: &Action) -> Result<()> {
         Action::WriteCodecConfig { file, codecs } => wp_config::rewrite_codecs(file, codecs),
         Action::RestartWirePlumber => pw::restart_wireplumber().await,
         Action::ReconnectDevice { address } => bluez::reconnect(address).await,
+        Action::BlockDevice { address, blocked } => bluez::set_blocked(address, *blocked).await,
         Action::Manual { .. } => Ok(()),
     }
 }
@@ -713,6 +753,27 @@ pub async fn apply_action(action: &Action) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn autoconnect_drift_is_an_info_with_a_safe_fix() {
+        use crate::model::testutil::*;
+        let mut snap = snapshot_with(headset_device(false));
+        snap.headsets[0].auto_connect = false;
+        let f: Vec<_> = check_autoconnect(&snap);
+        assert_eq!(f.len(), 1);
+        assert_eq!(
+            (f[0].check, f[0].severity),
+            ("autoconnect-drift", Severity::Info)
+        );
+        assert!(matches!(
+            f[0].fixes[0].action,
+            Action::BlockDevice { blocked: true, .. }
+        ));
+        assert!(!f[0].fixes[0].action.disruptive());
+        // Connected by hand: nothing to report until it drops.
+        snap.headsets[0].connected = true;
+        assert!(check_autoconnect(&snap).is_empty());
+    }
     use crate::model::testutil::*;
     use crate::model::Snapshot;
 

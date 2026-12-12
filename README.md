@@ -21,6 +21,8 @@ btaudioctl codecs <device>     # which A2DP codecs the headset offers and why yo
 btaudioctl profile <device> headset-head-unit   # switch music <-> call profile
 btaudioctl default <device>    # make it the default output and input
 btaudioctl reconnect <device>  # drop and re-establish the link (refused while audio plays)
+btaudioctl connect <device>    # connect now;  disconnect <device>  drops it (refused while audio plays)
+btaudioctl autoconnect <device> off   # refuse the headset's own connection attempts (it stays on your other host)
 btaudioctl codec <device> aac  # switch the A2DP codec (no reconnect); without a name, list them
 btaudioctl tray                # StatusNotifierItem tray with all of the above
 ```
@@ -69,6 +71,7 @@ opens the menu.
 | `stream-orphaned` | an app's stream points at a device node that vanished; it plays into nothing | retarget via metadata, or link port-by-port for `dont-reconnect` streams |
 | `defaults` | the only connected headset is not the default device | set defaults |
 | `codec-not-installed` / `codec-disabled` | headset supports AAC/aptX/LDAC/aptX Adaptive but the plugin is missing or excluded | distro install hint / rewrite the list |
+| `autoconnect-drift` | BlueZ's `Blocked` flag disagrees with the headset's auto-connect setting (the tray keeps them in step; without it, `--fix` does) | set `Blocked` |
 | `aptx-*` | the optional aptX Adaptive stack is half installed (plugin without `SPA_PLUGIN_DIR`, HQ layout on a stock PipeWire, one overlay package without the other) | re-run the installer / install both overlays |
 
 Disruptive fixes are never applied while a stream is running unless you pass

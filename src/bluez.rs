@@ -41,6 +41,10 @@ pub struct Device {
     pub class: u32,
     pub connected: bool,
     pub paired: bool,
+    /// `org.bluez.Device1.Trusted`: incoming service connections need no authorization.
+    pub trusted: bool,
+    /// `org.bluez.Device1.Blocked`: every incoming connection is rejected.
+    pub blocked: bool,
     pub uuids: Vec<String>,
     pub modalias: Option<String>,
     pub battery: Option<u8>,
@@ -152,6 +156,8 @@ pub async fn list_devices() -> Result<Vec<Device>> {
                             class: get_u32(props, "Class").unwrap_or(0),
                             connected: get_bool(props, "Connected"),
                             paired: get_bool(props, "Paired"),
+                            trusted: get_bool(props, "Trusted"),
+                            blocked: get_bool(props, "Blocked"),
                             uuids: get_strv(props, "UUIDs"),
                             modalias: get_str(props, "Modalias"),
                             battery: None,
@@ -237,6 +243,20 @@ pub async fn disconnect(address: &str) -> Result<()> {
     Ok(())
 }
 
+/// Sets `org.bluez.Device1.Blocked`. Blocking a connected device drops it at once.
+pub async fn set_blocked(address: &str, blocked: bool) -> Result<()> {
+    let conn = Connection::system().await?;
+    let p = device_proxy(&conn, address).await?;
+    let current: bool = p.get_property("Blocked").await.unwrap_or(false);
+    if current == blocked {
+        return Ok(());
+    }
+    p.set_property("Blocked", blocked)
+        .await
+        .with_context(|| format!("setting Blocked={blocked} on {address}"))?;
+    Ok(())
+}
+
 pub async fn connect(address: &str) -> Result<()> {
     let conn = Connection::system().await?;
     let p = device_proxy(&conn, address).await?;
@@ -271,6 +291,8 @@ mod tests {
             class: 0,
             connected: true,
             paired: true,
+            trusted: true,
+            blocked: false,
             uuids: uuids.iter().map(|s| s.to_string()).collect(),
             modalias: modalias.map(String::from),
             battery: None,

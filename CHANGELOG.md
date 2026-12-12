@@ -20,6 +20,12 @@ All notable changes to btaudioctl are recorded here. The format follows
   Knobs: `aptx max-level`, `adaptation`, `climb-hold`, `ttp`, `ttp-hq`;
   `aptx mode adaptive`; a bitrate-cap submenu in the tray.
 
+- Per-device auto-connect: `btaudioctl autoconnect <device> off` refuses the
+  headset's own connection attempts (BlueZ `Blocked`, reconciled from
+  btaudioctl's preferences) so it stays on your other host; a checkbox in the
+  tray, `connect` / `disconnect` commands and tray items, and a doctor check
+  (`autoconnect-drift`) that repairs the flag when the tray is not running.
+
 ### Changed
 
 - `install-user-plugin.sh` keeps an existing drop-in on re-run (the settings

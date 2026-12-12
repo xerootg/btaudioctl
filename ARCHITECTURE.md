@@ -67,6 +67,21 @@ settings every 30 s or right after a command.
 - **Apple AAP** (next): L2CAP PSM 0x1001, see LibrePods; needs BlueZ
   `DeviceID = bluetooth:004C:...` for some features.
 
+## Auto-connect (`autoconnect`)
+
+A headset paired to two hosts connects to whichever it last saw. BlueZ has
+no "don't accept this device today" switch; the one primitive that refuses
+a paired device at the host is `org.bluez.Device1.Blocked`, which the kernel
+enforces before any profile comes up. btaudioctl keeps the user's choice in
+its own preferences file (`$XDG_CONFIG_HOME/btaudioctl/prefs.json`,
+`auto_connect` per address, defaults omitted) and *reconciles* it onto
+`Blocked`: off and disconnected means blocked; a hand connection lifts the
+block for the session; the tray's refresh loop, `disconnect` and `doctor
+--fix` put it back once the link drops. Reconciliation is a pure function
+of the snapshot (`autoconnect::drift`) so the doctor check, the tray and
+the tests share one rule. The choice never drops a live link: turning it off
+while connected takes effect at the next disconnect.
+
 ## aptX Adaptive settings (`wp_config::AptxConfig`)
 
 The codec plugin is configured by environment variables of the WirePlumber

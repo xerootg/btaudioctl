@@ -162,6 +162,10 @@ pub struct Headset {
     pub name: String,
     pub connected: bool,
     pub paired: bool,
+    /// BlueZ rejects this device's connection attempts (see `autoconnect`).
+    pub blocked: bool,
+    /// The user's choice: accept the headset's own connection attempts.
+    pub auto_connect: bool,
     pub battery: Option<u8>,
     pub supports_hfp: bool,
     pub supports_a2dp: bool,
@@ -207,7 +211,11 @@ impl Headset {
     }
     pub fn short_status(&self) -> String {
         if !self.connected {
-            return "not connected".into();
+            return if self.auto_connect {
+                "not connected".into()
+            } else {
+                "not connected · auto-connect off".into()
+            };
         }
         let mut s = String::new();
         if let Some(b) = self.battery {
@@ -365,7 +373,23 @@ pub struct Snapshot {
 impl Snapshot {
     pub async fn capture() -> Result<Self> {
         let (devices, graph) = tokio::try_join!(bluez::list_devices(), pw::capture())?;
-        Ok(Self::build(devices, graph, HostInfo::gather()))
+        let prefs = match crate::autoconnect::Prefs::load() {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("preferences unreadable, using defaults: {e:#}");
+                Default::default()
+            }
+        };
+        let mut snap = Self::build(devices, graph, HostInfo::gather());
+        snap.apply_prefs(&prefs);
+        Ok(snap)
+    }
+
+    /// Folds the user's per-device choices into the headsets.
+    pub fn apply_prefs(&mut self, prefs: &crate::autoconnect::Prefs) {
+        for h in &mut self.headsets {
+            h.auto_connect = prefs.auto_connect(&h.address);
+        }
     }
 
     /// Pure join, so it can be unit-tested with fixtures.
@@ -447,6 +471,8 @@ impl Snapshot {
                     name: d.name.clone(),
                     connected: d.connected,
                     paired: d.paired,
+                    blocked: d.blocked,
+                    auto_connect: true,
                     battery: d.battery,
                     supports_hfp: d.supports_hfp(),
                     supports_a2dp: d.supports_a2dp(),
@@ -574,10 +600,17 @@ impl Snapshot {
                 h.address,
                 if h.connected {
                     "connected"
+                } else if h.blocked {
+                    "paired, not connected (auto-connect off)"
                 } else {
                     "paired, not connected"
                 }
             );
+            if !h.auto_connect && h.connected {
+                out.push_str(
+                    "  auto-connect: off (connected by hand; blocked again after it disconnects)\n",
+                );
+            }
             if !h.connected {
                 continue;
             }
@@ -680,6 +713,8 @@ pub(crate) mod testutil {
             class: 0x2c0404,
             connected,
             paired: true,
+            trusted: true,
+            blocked: false,
             uuids: vec![
                 bluez::UUID_A2DP_SINK.into(),
                 bluez::UUID_HFP_HF.into(),
@@ -723,8 +758,12 @@ pub(crate) mod testutil {
     }
 
     pub fn snapshot() -> Snapshot {
+        snapshot_with(headset_device(true))
+    }
+
+    pub fn snapshot_with(device: bluez::Device) -> Snapshot {
         Snapshot::build(
-            vec![headset_device(true)],
+            vec![device],
             pw::parse(FIXTURE).unwrap(),
             host(
                 &[

@@ -1,6 +1,6 @@
 pkgbase = btaudioctl
 	pkgdesc = Bluetooth audio headset manager for PipeWire + BlueZ: health checks, fixes, tray, codec and vendor controls
-	pkgver = 0.1.0
+	pkgver = 0.2.0
 	pkgrel = 1
 	url = https://github.com/xerootg/btaudioctl
 	arch = x86_64

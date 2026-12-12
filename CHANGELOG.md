@@ -6,6 +6,8 @@ All notable changes to btaudioctl are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
 ### Added
 
 - `vendor --dump`: every BMAP frame the headset sends, decoded with a
@@ -69,4 +71,5 @@ First release.
   user-plugin installer, and a rebuild script that produces exact-version
   overlay packages for Ubuntu's PipeWire and BlueZ.
 
+[0.2.0]: https://github.com/xerootg/btaudioctl/releases/tag/v0.2.0
 [0.1.0]: https://github.com/xerootg/btaudioctl/releases/tag/v0.1.0

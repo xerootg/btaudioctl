@@ -4,7 +4,7 @@
 # (updpkgsums) and committed after each release; between a tag and that
 # commit it may lag by one version.
 pkgname=btaudioctl
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Bluetooth audio headset manager for PipeWire + BlueZ: health checks, fixes, tray, codec and vendor controls"
 arch=('x86_64' 'aarch64')

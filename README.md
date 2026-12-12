@@ -41,6 +41,7 @@ Vendor controls, the things the phone app does (Bose QC Ultra Headphones 2nd Gen
 
 ```
 btaudioctl vendor <device>             # battery, mode, ANC, spatial, sidetone, EQ ...
+btaudioctl vendor <device> --dump      # every protocol frame, decoded as far as known (docs/bose-bmap.md)
 btaudioctl mode <device> aware         # quiet | aware | immersion | cinema | <custom profile>
 btaudioctl anc <device> 7              # noise cancelling strength 0 (ambient) .. 10 (max)
 btaudioctl spatial <device> head       # off | room | head

@@ -62,6 +62,25 @@ pub struct Mode {
     pub idx: u8,
     pub name: String,
     pub preset: bool,
+    /// Vendor icon id for the mode (Bose: 0x01 quiet, 0x02 aware, 0x22
+    /// immersion, 0x24 cinema, 0x15 walking, ...).
+    #[serde(default)]
+    pub icon: u8,
+    /// The settings the mode applies, when the config frame carries them.
+    #[serde(default)]
+    pub settings: Option<ModeSettings>,
+}
+
+/// Audio settings stored in a mode slot. Same field order as the live
+/// audio-settings frame; for Bose presets the device reports zeros here and
+/// applies its built-in values, so only custom slots are meaningful.
+#[derive(Debug, Clone, Copy, Serialize, Default, PartialEq)]
+pub struct ModeSettings {
+    pub cnc: u8,
+    pub auto_cnc: bool,
+    pub spatial: u8,
+    pub wind_block: bool,
+    pub anc_on: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -70,6 +89,10 @@ pub struct VendorStatus {
     pub firmware: String,
     pub battery: Option<u8>,
     pub mode_idx: Option<u8>,
+    /// The device reports no active mode slot (settings changed outside a
+    /// mode, e.g. the ANC slider); Bose shows this as "custom".
+    #[serde(default)]
+    pub mode_custom: bool,
     pub modes: Vec<Mode>,
     /// Raw noise-cancelling level on the device's scale: 0 = max ANC,
     /// `cnc_max` = most ambient.
@@ -111,9 +134,13 @@ impl VendorStatus {
             o,
             "{:<14} {}  (available: {})",
             "mode",
-            self.mode_name()
-                .map(capitalize)
-                .unwrap_or_else(|| "unknown".into()),
+            self.mode_name().map(capitalize).unwrap_or_else(|| {
+                if self.mode_custom {
+                    "custom (no mode active)".into()
+                } else {
+                    "unknown".into()
+                }
+            }),
             self.modes
                 .iter()
                 .map(|m| m.name.as_str())
@@ -263,4 +290,9 @@ pub trait VendorControl: Send {
     fn kind(&self) -> VendorKind;
     fn status(&mut self) -> Result<VendorStatus>;
     fn apply(&mut self, cmd: &VendorCommand) -> Result<()>;
+    /// Every frame the device sends while answering the status queries,
+    /// decoded as far as the protocol is understood, one line each. Frames
+    /// the adapter cannot name are included with their raw bytes so the
+    /// output doubles as a capture for reverse engineering.
+    fn dump(&mut self) -> Result<Vec<String>>;
 }

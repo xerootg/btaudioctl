@@ -78,7 +78,13 @@ enum Cmd {
     /// Dump the joined BlueZ + PipeWire snapshot as JSON.
     Json,
     /// Vendor settings (battery, mode, ANC, EQ, ...) read over the control channel.
-    Vendor { device: String },
+    Vendor {
+        device: String,
+        /// Print every protocol frame the headset sends, decoded as far as
+        /// known, with raw bytes (for reverse engineering).
+        #[arg(long)]
+        dump: bool,
+    },
     /// Show or set the listening mode (e.g. quiet, aware, immersion, cinema, or a custom profile).
     Mode {
         device: String,
@@ -403,9 +409,15 @@ async fn main() -> Result<()> {
             let snap = model::Snapshot::capture().await?;
             println!("{}", serde_json::to_string_pretty(&snap)?);
         }
-        Cmd::Vendor { device } => {
-            let st = with_vendor(&device, |s| s.status()).await?;
-            print!("{}", st.render());
+        Cmd::Vendor { device, dump } => {
+            if dump {
+                for line in with_vendor(&device, |s| s.dump()).await? {
+                    println!("{line}");
+                }
+            } else {
+                let st = with_vendor(&device, |s| s.status()).await?;
+                print!("{}", st.render());
+            }
         }
         Cmd::Mode { device, name } => {
             let st = with_vendor(&device, move |s| {

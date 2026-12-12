@@ -310,9 +310,13 @@ impl State {
                 SubMenu {
                     label: format!(
                         "Mode: {}",
-                        vs.mode_name()
-                            .map(vendor::capitalize)
-                            .unwrap_or_else(|| "?".into())
+                        vs.mode_name().map(vendor::capitalize).unwrap_or_else(|| {
+                            if vs.mode_custom {
+                                "Custom".into()
+                            } else {
+                                "?".into()
+                            }
+                        })
                     ),
                     icon_name: "audio-headphones".into(),
                     submenu: vec![RadioGroup {

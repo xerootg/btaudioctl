@@ -4,6 +4,16 @@ All notable changes to btaudioctl are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `vendor --dump`: every BMAP frame the headset sends, decoded with a
+  confidence level and raw bytes; `docs/bose-bmap.md` records the layout,
+  including the mode-slot settings, icons and the "no mode active" state.
+- Mode slots carry their icon and settings; the tray shows "Custom" when the
+  headset reports no active mode instead of "?".
+
 ## [0.1.0] - 2026-12-11
 
 First release.

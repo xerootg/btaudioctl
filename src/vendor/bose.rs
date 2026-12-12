@@ -12,7 +12,7 @@
 //! payload layouts, so they are refused until verified.
 
 use super::rfcomm::RfcommSocket;
-use super::{Mode, VendorCommand, VendorControl, VendorKind, VendorStatus};
+use super::{Mode, ModeSettings, VendorCommand, VendorControl, VendorKind, VendorStatus};
 use anyhow::{anyhow, bail, Context, Result};
 use std::time::Duration;
 
@@ -110,6 +110,252 @@ impl Frame {
     fn addr(&self) -> (u8, u8) {
         (self.fblock, self.func)
     }
+}
+
+/// How far a function address is understood.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confidence {
+    /// Verified on hardware (round trips, or documented by bosectl).
+    Known,
+    /// Field layout inferred from captures; may be wrong in the details.
+    Tentative,
+    /// Seen on the wire, meaning unknown.
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decoded {
+    pub name: &'static str,
+    pub confidence: Confidence,
+    pub fields: Vec<(&'static str, String)>,
+}
+
+fn op_name(op: u8) -> &'static str {
+    match op {
+        OP_SET => "SET",
+        OP_GET => "GET",
+        OP_SETGET => "SETGET",
+        OP_STATUS => "STATUS",
+        OP_ERROR => "ERROR",
+        OP_START => "START",
+        OP_RESULT => "RESULT",
+        OP_PROCESSING => "PROCESSING",
+        _ => "?",
+    }
+}
+
+/// Decode one frame by function address. Everything the adapter reads for
+/// `status()` is `Known`; the rest of what the headset volunteers in the
+/// mode dump is `Tentative` or `Unknown` and shown with raw bytes.
+pub fn decode_frame(f: &Frame) -> Decoded {
+    use Confidence::*;
+    let p = &f.payload;
+    let b = |i: usize| p.get(i).copied();
+    let mut fields: Vec<(&'static str, String)> = Vec::new();
+    let (name, confidence) = match f.addr() {
+        (0, 5) => {
+            fields.push(("firmware", String::from_utf8_lossy(p).into_owned()));
+            ("firmware version", Known)
+        }
+        (1, 2) => {
+            fields.push((
+                "name",
+                String::from_utf8_lossy(p.get(1..).unwrap_or(&[])).into_owned(),
+            ));
+            ("product name", Known)
+        }
+        (1, 5) => {
+            if let (Some(steps), Some(level)) = (b(0), b(1)) {
+                fields.push(("steps", steps.to_string()));
+                fields.push(("level", format!("{level} (0 = max ANC)")));
+            }
+            if let Some(x) = b(2) {
+                fields.push(("byte2", format!("{x:#04x} (unknown)")));
+            }
+            ("noise cancelling (CNC)", Known)
+        }
+        (1, 7) => {
+            for g in p.chunks(4) {
+                if g.len() == 4 {
+                    fields.push((
+                        "band",
+                        format!(
+                            "id {} = {} (range {}..={})",
+                            g[3], g[2] as i8, g[0] as i8, g[1] as i8
+                        ),
+                    ));
+                }
+            }
+            ("equaliser", Known)
+        }
+        (1, 10) => {
+            if let Some(x) = b(0) {
+                fields.push(("enabled", (x & 1 != 0).to_string()));
+                fields.push(("raw", format!("{x:#04x} (upper bits unknown)")));
+            }
+            ("multipoint", Known)
+        }
+        (1, 11) => {
+            if let (Some(en), Some(level), Some(mask)) = (b(0), b(1), b(2)) {
+                fields.push(("enabled", (en != 0).to_string()));
+                fields.push(("level", level.to_string()));
+                fields.push(("supported-mask", format!("{mask:#04x} (tentative)")));
+            }
+            ("sidetone", Known)
+        }
+        (1, 24) => {
+            fields.push(("enabled", b(0).map(|x| x != 0).unwrap_or(false).to_string()));
+            ("auto-pause on removal", Known)
+        }
+        (2, 2) => {
+            if let Some(x) = b(0) {
+                fields.push(("percent", x.to_string()));
+            }
+            if p.len() >= 3 {
+                let mins = u16::from_be_bytes([p[1], p[2]]);
+                fields.push((
+                    "minutes-left",
+                    if mins == 0xffff {
+                        "unknown (0xffff)".into()
+                    } else {
+                        mins.to_string()
+                    },
+                ));
+            }
+            if let Some(x) = b(3) {
+                fields.push(("charging", format!("{x:#04x} (tentative)")));
+            }
+            ("battery", Known)
+        }
+        (31, 0) => {
+            fields.push(("version", String::from_utf8_lossy(p).into_owned()));
+            ("modes block version", Tentative)
+        }
+        (31, 1) => ("get all modes (session marker)", Known),
+        (31, 2) => {
+            if p.len() >= 7 {
+                fields.push(("presets", p[0].to_string()));
+                fields.push(("custom-slots", p[1].to_string()));
+                fields.push(("custom-slot-mask", format!("{:#04x}", p[5])));
+                fields.push(("byte6", format!("{:#04x} (unknown)", p[6])));
+            }
+            ("mode slot capabilities", Tentative)
+        }
+        (31, 3) => {
+            match b(0) {
+                Some(0xff) => fields.push(("mode", "none active (custom settings)".into())),
+                Some(i) => fields.push(("mode", format!("slot {i}"))),
+                None => {}
+            }
+            ("current mode", Known)
+        }
+        (31, 6) => {
+            if let Some(m) = parse_mode_config_full(p) {
+                fields.push(("slot", m.idx.to_string()));
+                fields.push(("name", m.name.clone()));
+                fields.push(("icon", format!("{:#04x}", m.icon)));
+                fields.push(("preset", m.preset.to_string()));
+                if let Some(s) = m.settings {
+                    fields.push((
+                        "settings",
+                        format!(
+                            "cnc {} auto {} spatial {} wind {} anc {}",
+                            s.cnc, s.auto_cnc as u8, s.spatial, s.wind_block as u8, s.anc_on as u8
+                        ),
+                    ));
+                }
+                if p.len() >= 48 {
+                    fields.push((
+                        "flags",
+                        format!("custom {} configured {} enabled {}", p[3], p[4], p[5]),
+                    ));
+                    fields.push((
+                        "mask",
+                        format!(
+                            "{:#04x} (tentative: which settings the slot overrides)",
+                            p[41]
+                        ),
+                    ));
+                    fields.push((
+                        "tail",
+                        format!("{} (unknown)", hex(&p[38..41]) + " .. " + &hex(&p[47..])),
+                    ));
+                }
+            } else if let Some(i) = b(0) {
+                fields.push(("slot", format!("{i} (empty)")));
+            }
+            ("mode slot config", Known)
+        }
+        (31, 8) => {
+            if p.len() >= 3 {
+                fields.push(("slots", p[0].to_string()));
+                fields.push(("configured-mask", format!("{:#04x}", p[2])));
+            }
+            ("mode slot usage", Tentative)
+        }
+        (31, 10) => {
+            if let Some(a) = AudioSettings::parse(p) {
+                fields.push((
+                    "settings",
+                    format!(
+                        "cnc {} auto {} spatial {} wind {} anc {}",
+                        a.cnc, a.auto_cnc as u8, a.spatial, a.wind_block as u8, a.anc_on as u8
+                    ),
+                ));
+            }
+            ("audio settings", Known)
+        }
+        (31, 11) => {
+            if let Some(x) = b(0) {
+                fields.push(("mask", format!("{x:#04x} (matches configured slots)")));
+            }
+            ("mode cycle / favourites?", Unknown)
+        }
+        _ => ("unknown", Unknown),
+    };
+    Decoded {
+        name,
+        confidence,
+        fields,
+    }
+}
+
+/// One text line per frame: address, op, name, confidence, fields, raw bytes.
+pub fn render_frame(f: &Frame) -> String {
+    let d = decode_frame(f);
+    let conf = match d.confidence {
+        Confidence::Known => "",
+        Confidence::Tentative => " [tentative]",
+        Confidence::Unknown => " [unknown]",
+    };
+    let fields = d
+        .fields
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("  ");
+    format!(
+        "[{:>2}.{:<2}] {:<10} {}{}{}{}\n        raw: {}",
+        f.fblock,
+        f.func,
+        op_name(f.op),
+        d.name,
+        conf,
+        if fields.is_empty() { "" } else { "  " },
+        fields,
+        if f.payload.is_empty() {
+            "(empty)".to_string()
+        } else {
+            hex(&f.payload)
+        }
+    )
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter()
+        .map(|x| format!("{x:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Split concatenated frames; stops at the first malformed one.
@@ -234,6 +480,15 @@ impl AudioSettings {
 
 /// Mode slot as reported by a 48-byte ModeConfig STATUS (wolverine layout).
 pub fn parse_mode_config(p: &[u8]) -> Option<Mode> {
+    parse_mode_config_full(p).filter(|m| m.preset || !m.name.is_empty())
+}
+
+/// Layout of a 48-byte mode slot frame (captured on a QC Ultra 2nd Gen):
+/// `[0] slot  [1] 0  [2] icon  [3] custom  [4] configured  [5] enabled
+/// [6..38] name (NUL-padded)  [38..41] 0  [41] mask?  [42..47] cnc, auto_cnc,
+/// spatial, wind_block, anc_on  [47] 1`. Shorter frames (older firmware,
+/// bosectl's layout) carry the name at `[3..35]` and no settings.
+fn parse_mode_config_full(p: &[u8]) -> Option<Mode> {
     if p.len() < 6 {
         return None;
     }
@@ -252,9 +507,21 @@ pub fn parse_mode_config(p: &[u8]) -> Option<Mode> {
     let name = String::from_utf8_lossy(&name_bytes[..end]).into_owned();
     let configured = p.len() < 48 || p[4] != 0;
     let preset = PRESET_MODES.iter().any(|(i, _)| *i == idx);
-    if !preset && (!configured || name.is_empty()) {
+    if !preset && !configured {
         return None;
     }
+    let icon = if p.len() >= 48 { p[2] } else { 0 };
+    let settings = if p.len() >= 48 {
+        Some(ModeSettings {
+            cnc: p[42],
+            auto_cnc: p[43] != 0,
+            spatial: p[44],
+            wind_block: p[45] != 0,
+            anc_on: p[46] != 0,
+        })
+    } else {
+        None
+    };
     let name = if preset {
         PRESET_MODES
             .iter()
@@ -264,7 +531,13 @@ pub fn parse_mode_config(p: &[u8]) -> Option<Mode> {
     } else {
         name
     };
-    Some(Mode { idx, name, preset })
+    Some(Mode {
+        idx,
+        name,
+        preset,
+        icon,
+        settings,
+    })
 }
 
 pub struct BoseDevice<T: Transport> {
@@ -278,6 +551,9 @@ impl<T: Transport> BoseDevice<T> {
 
     fn check(&self, data: &[u8], addr: (u8, u8)) -> Result<Frame> {
         let frames = parse_frames(data);
+        for f in frames.iter().filter(|f| f.addr() != addr) {
+            tracing::debug!(frame = %render_frame(f), "unsolicited bmap frame");
+        }
         if let Some(f) = frames.iter().find(|f| f.addr() == addr) {
             if f.op == OP_ERROR {
                 let code = f.payload.first().copied().unwrap_or(0);
@@ -302,9 +578,40 @@ impl<T: Transport> BoseDevice<T> {
         }
     }
 
+    /// Every frame received in answer to one GET, matching or not.
+    fn get_frames(&mut self, addr: (u8, u8)) -> Result<Vec<Frame>> {
+        let data = self.t.send_recv(&packet(addr, OP_GET, &[]), false)?;
+        Ok(parse_frames(&data))
+    }
+    /// All frames the device sends for the status queries plus the mode
+    /// dump, in wire order.
+    pub fn dump_frames(&mut self) -> Result<Vec<Frame>> {
+        let mut out = Vec::new();
+        for a in [
+            addr::BATTERY,
+            addr::FIRMWARE,
+            addr::PRODUCT_NAME,
+            addr::CURRENT_MODE,
+            addr::CNC,
+            addr::AUDIO_SETTINGS,
+            addr::SIDETONE,
+            addr::MULTIPOINT,
+            addr::AUTO_PAUSE,
+            addr::EQ,
+        ] {
+            out.extend(self.get_frames(a)?);
+        }
+        let data = self
+            .t
+            .send_recv(&packet(addr::GET_ALL_MODES, OP_START, &[]), true)?;
+        out.extend(parse_frames(&data));
+        Ok(out)
+    }
     fn get(&mut self, addr: (u8, u8)) -> Result<Vec<u8>> {
         let data = self.t.send_recv(&packet(addr, OP_GET, &[]), false)?;
-        Ok(self.check(&data, addr)?.payload)
+        let payload = self.check(&data, addr)?.payload;
+        tracing::debug!(?addr, payload = %hex(&payload), "bmap get");
+        Ok(payload)
     }
     fn setget(&mut self, addr: (u8, u8), payload: &[u8]) -> Result<Frame> {
         let data = self.t.send_recv(&packet(addr, OP_SETGET, payload), false)?;
@@ -328,18 +635,26 @@ impl<T: Transport> BoseDevice<T> {
         let p = self.get(addr::PRODUCT_NAME)?;
         Ok(String::from_utf8_lossy(p.get(1..).unwrap_or(&[])).into_owned())
     }
-    pub fn mode_idx(&mut self) -> Result<u8> {
-        self.get(addr::CURRENT_MODE)?
+    /// `None` when the device reports 0xff: no mode slot is active because
+    /// a setting was changed outside a mode (the app shows "custom").
+    pub fn mode_idx(&mut self) -> Result<Option<u8>> {
+        let idx = self
+            .get(addr::CURRENT_MODE)?
             .first()
             .copied()
-            .ok_or_else(|| anyhow!("empty mode reply"))
+            .ok_or_else(|| anyhow!("empty mode reply"))?;
+        Ok((idx != 0xff).then_some(idx))
     }
     /// All configured mode slots: presets 0..3 plus custom profiles.
     pub fn modes(&mut self) -> Result<Vec<Mode>> {
         let data = self
             .t
             .send_recv(&packet(addr::GET_ALL_MODES, OP_START, &[]), true)?;
-        let mut modes: Vec<Mode> = parse_frames(&data)
+        let frames = parse_frames(&data);
+        for f in &frames {
+            tracing::debug!(addr = ?f.addr(), op = f.op, payload = %hex(&f.payload), "bmap mode frame");
+        }
+        let mut modes: Vec<Mode> = frames
             .iter()
             .filter(|f| f.addr() == addr::MODE_CONFIG && f.op == OP_STATUS)
             .filter_map(|f| parse_mode_config(&f.payload))
@@ -350,6 +665,7 @@ impl<T: Transport> BoseDevice<T> {
                     idx,
                     name: name.into(),
                     preset: true,
+                    ..Default::default()
                 });
             }
         }
@@ -451,10 +767,16 @@ impl<T: Transport> VendorControl for BoseDevice<T> {
         VendorKind::Bose
     }
 
+    fn dump(&mut self) -> Result<Vec<String>> {
+        Ok(self.dump_frames()?.iter().map(render_frame).collect())
+    }
+
     fn status(&mut self) -> Result<VendorStatus> {
         // Battery first: a wrong channel or a dead link fails here fast.
         let battery = self.battery()?;
-        let mode_idx = self.mode_idx().ok();
+        let mode_read = self.mode_idx().ok();
+        let mode_idx = mode_read.flatten();
+        let mode_custom = mode_read == Some(None);
         let modes = self.modes().unwrap_or_default();
         let (cnc, cnc_max) = self.cnc().unwrap_or((0, 10));
         let audio = self.audio_settings().ok();
@@ -463,6 +785,7 @@ impl<T: Transport> VendorControl for BoseDevice<T> {
             firmware: self.firmware().unwrap_or_default(),
             battery: Some(battery),
             mode_idx,
+            mode_custom,
             modes,
             cnc: Some(audio.map(|a| a.cnc).unwrap_or(cnc)),
             cnc_max,
@@ -648,6 +971,8 @@ mod tests {
             mode_idx: Some(0),
             modes: vec![Mode {
                 idx: 0,
+                icon: 0,
+                settings: None,
                 name: "quiet".into(),
                 preset: true,
             }],
@@ -657,5 +982,65 @@ mod tests {
         };
         assert_eq!(s.summary(), "Quiet · ANC 10/10");
         assert_eq!(s.anc_strength(), Some(10));
+    }
+
+    #[test]
+    fn decodes_captured_mode_dump_frames() {
+        // Frames a QC Ultra 2nd Gen volunteers after GET_ALL_MODES.
+        let slot = Frame {
+            fblock: 31,
+            func: 8,
+            op: OP_STATUS,
+            payload: vec![0x0b, 0x00, 0x1f],
+        };
+        let d = decode_frame(&slot);
+        assert_eq!(d.name, "mode slot usage");
+        assert_eq!(d.confidence, Confidence::Tentative);
+        assert!(d
+            .fields
+            .iter()
+            .any(|(k, v)| *k == "configured-mask" && v == "0x1f"));
+
+        let cur = Frame {
+            fblock: 31,
+            func: 3,
+            op: OP_STATUS,
+            payload: vec![0xff],
+        };
+        assert!(decode_frame(&cur).fields[0].1.contains("none active"));
+
+        let mut custom = vec![0x04, 0x00, 0x15, 0x01, 0x01, 0x01];
+        custom.extend_from_slice(b"Run");
+        custom.resize(38, 0);
+        custom.extend_from_slice(&[0, 0, 0, 0x1d, 0, 0, 0, 1, 1, 1]);
+        let m = parse_mode_config(&custom).unwrap();
+        assert_eq!(
+            (m.idx, m.name.as_str(), m.preset, m.icon),
+            (4, "Run", false, 0x15)
+        );
+        let s = m.settings.unwrap();
+        assert!(s.wind_block && s.anc_on && !s.auto_cnc && s.cnc == 0 && s.spatial == 0);
+
+        let unknown = Frame {
+            fblock: 31,
+            func: 11,
+            op: OP_STATUS,
+            payload: vec![0x1f, 0xff, 0xff, 0xff, 0xff],
+        };
+        let line = render_frame(&unknown);
+        assert!(
+            line.contains("[unknown]") && line.contains("raw: 1f ff ff ff ff"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn current_mode_ff_is_custom() {
+        let mut dev = BoseDevice::new(Fake::new(vec![reply(
+            addr::CURRENT_MODE,
+            OP_STATUS,
+            &[0xff],
+        )]));
+        assert_eq!(dev.mode_idx().unwrap(), None);
     }
 }

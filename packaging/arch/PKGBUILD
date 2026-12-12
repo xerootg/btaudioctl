@@ -16,7 +16,7 @@ optdepends=('vulkan-icd-loader: GPU rendering for the HUD (software fallback wit
             'libfdk-aac: AAC codec for PipeWire (package pipewire-audio builds it in)')
 makedepends=('cargo')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('683f03abf54875ac2e9e03dd2f836572c742f49cf2b108888fbd91f584b93190')
+sha256sums=('13b866af7a7fb843685f8e4aedaae58ffde37b3b16f5deeb787fc15891c30319')
 
 prepare() {
   cd "$pkgname-$pkgver"

@@ -1,0 +1,1146 @@
+diff --git a/crates/spa-codec-aptx-adaptive/src/abr.rs b/crates/spa-codec-aptx-adaptive/src/abr.rs
+new file mode 100644
+index 0000000..0c5e296
+--- /dev/null
++++ b/crates/spa-codec-aptx-adaptive/src/abr.rs
+@@ -0,0 +1,329 @@
++//! Proactive bitrate adaptation.
++//!
++//! PipeWire's `media-sink` asks a codec for a lower level only when `send()` fails with
++//! `EAGAIN` (the socket is full: four packets of backlog), and for a higher one every second
++//! the backlog is empty. A radio link that loses packets without ever filling the socket
++//! never trips the first rule, so the ladder climbs to the top and stays there while audio
++//! drops out. This controller looks at the unsent backlog before every send (`abr_process`)
++//! and steps down early, then holds the ladder down for a while before it may climb again.
++//! The hold doubles when the link relapses soon after a step down, and resets once it has
++//! been quiet.
++//!
++//! Pure state machine: every decision takes the time as an argument, so it is testable
++//! without sleeping, and it never allocates (it runs on the data thread).
++
++use std::time::{Duration, Instant};
++
++/// Why a level changed, for the log line.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum Reason {
++    /// The backlog reached [`Tuning::queue_now`] packets before one send.
++    Queue,
++    /// The backlog stayed at [`Tuning::queue_streak`] packets or more for
++    /// [`Tuning::streak_len`] sends in a row.
++    Backlog,
++    /// PipeWire's rule: `send()` returned `EAGAIN`.
++    SocketFull,
++    /// PipeWire's rule: the backlog was empty at its 1 s tick.
++    Drained,
++}
++
++impl Reason {
++    pub fn as_str(self) -> &'static str {
++        match self {
++            Reason::Queue => "queue",
++            Reason::Backlog => "backlog",
++            Reason::SocketFull => "socket-full",
++            Reason::Drained => "drained",
++        }
++    }
++}
++
++/// The controller's constants. [`Tuning::DEFAULT`] is production; tests use
++/// [`Tuning::PERMISSIVE`] to keep the ladder's own rules under test without clocks.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct Tuning {
++    /// Least time between two steps down from the backlog rules (a change per send would
++    /// hunt).
++    pub min_gap: Duration,
++    /// How long after a step down the ladder may not climb, the first time.
++    pub hold_base: Duration,
++    /// The hold never grows past this.
++    pub hold_max: Duration,
++    /// A step down this soon after the previous one doubles the hold.
++    pub relapse: Duration,
++    /// A backlog of this many whole packets steps down at once.
++    pub queue_now: usize,
++    /// A backlog of at least this many packets, `streak_len` sends in a row, steps down.
++    pub queue_streak: usize,
++    pub streak_len: u8,
++    /// Whether the backlog rules run at all. Off, only PipeWire's socket-full rule steps
++    /// down, and the hold still applies to it (`APTX_ADAPTIVE_ABR=0`).
++    pub proactive: bool,
++}
++
++impl Tuning {
++    pub const DEFAULT: Self = Self {
++        min_gap: Duration::from_millis(250),
++        hold_base: Duration::from_secs(5),
++        hold_max: Duration::from_secs(60),
++        relapse: Duration::from_secs(30),
++        queue_now: 3,
++        queue_streak: 2,
++        streak_len: 3,
++        proactive: true,
++    };
++
++    /// The production tuning with another base hold (`APTX_ADAPTIVE_ABR_HOLD_MS`); the
++    /// cap grows with it and zero means no hold at all.
++    pub fn with_hold(self, hold: Duration) -> Self {
++        Self {
++            hold_base: hold,
++            hold_max: self.hold_max.max(hold),
++            ..self
++        }
++    }
++
++    /// No gaps and no holds: level changes apply as asked, as before this controller.
++    #[cfg(test)]
++    pub const PERMISSIVE: Self = Self {
++        min_gap: Duration::ZERO,
++        hold_base: Duration::ZERO,
++        hold_max: Duration::ZERO,
++        relapse: Duration::ZERO,
++        ..Self::DEFAULT
++    };
++}
++
++#[derive(Debug, Clone)]
++pub struct Controller {
++    tuning: Tuning,
++    max_level: u8,
++    last_change: Option<Instant>,
++    last_down: Option<Instant>,
++    hold: Duration,
++    streak: u8,
++}
++
++impl Controller {
++    pub fn new(max_level: u8) -> Self {
++        Self::with_tuning(max_level, Tuning::DEFAULT)
++    }
++
++    pub fn with_tuning(max_level: u8, tuning: Tuning) -> Self {
++        Self {
++            tuning,
++            max_level,
++            last_change: None,
++            last_down: None,
++            hold: tuning.hold_base,
++            streak: 0,
++        }
++    }
++
++    /// The ladder never climbs above this level (`APTX_ADAPTIVE_MAX_LEVEL`).
++    pub fn max_level(&self) -> u8 {
++        self.max_level
++    }
++
++    pub fn set_max_level(&mut self, level: u8) {
++        self.max_level = level;
++    }
++
++    /// The current hold after a step down.
++    #[cfg(test)]
++    pub fn hold(&self) -> Duration {
++        self.hold
++    }
++
++    /// Before a send, with `queued` whole packets still unsent: whether to step down now,
++    /// and why.
++    pub fn on_send(&mut self, now: Instant, queued: usize) -> Option<Reason> {
++        if !self.tuning.proactive {
++            return None;
++        }
++        if queued >= self.tuning.queue_streak {
++            self.streak = self.streak.saturating_add(1);
++        } else {
++            self.streak = 0;
++        }
++        let reason = if queued >= self.tuning.queue_now {
++            Reason::Queue
++        } else if self.streak >= self.tuning.streak_len {
++            Reason::Backlog
++        } else {
++            return None;
++        };
++        self.gap_ok(now).then_some(reason)
++    }
++
++    /// A step down was asked for (by [`Controller::on_send`] or by PipeWire). Starts or
++    /// lengthens the hold on climbing back.
++    pub fn stepped_down(&mut self, now: Instant) {
++        self.hold = match self.last_down {
++            Some(t) if now.duration_since(t) < self.tuning.relapse => {
++                (self.hold * 2).min(self.tuning.hold_max)
++            }
++            _ => self.tuning.hold_base,
++        };
++        self.last_down = Some(now);
++        self.last_change = Some(now);
++        self.streak = 0;
++    }
++
++    /// Whether the ladder may climb from `level` now. PipeWire paces its own climbs (one a
++    /// second), so only the hold and the ceiling apply, not the gap.
++    pub fn may_step_up(&self, now: Instant, level: u8) -> bool {
++        level < self.max_level
++            && self
++                .last_down
++                .is_none_or(|t| now.duration_since(t) >= self.hold)
++    }
++
++    pub fn stepped_up(&mut self, now: Instant) {
++        self.last_change = Some(now);
++    }
++
++    fn gap_ok(&self, now: Instant) -> bool {
++        self.last_change
++            .is_none_or(|t| now.duration_since(t) >= self.tuning.min_gap)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn t0() -> Instant {
++        Instant::now()
++    }
++
++    #[test]
++    fn empty_backlog_never_steps() {
++        let mut c = Controller::new(7);
++        let t = t0();
++        for i in 0..1000 {
++            assert_eq!(c.on_send(t + Duration::from_millis(i), 0), None);
++            assert_eq!(c.on_send(t + Duration::from_millis(i), 1), None);
++        }
++    }
++
++    #[test]
++    fn three_queued_steps_down_at_once() {
++        let mut c = Controller::new(7);
++        assert_eq!(c.on_send(t0(), 3), Some(Reason::Queue));
++    }
++
++    #[test]
++    fn two_queued_needs_a_streak() {
++        let mut c = Controller::new(7);
++        let t = t0();
++        assert_eq!(c.on_send(t, 2), None);
++        assert_eq!(c.on_send(t, 2), None);
++        assert_eq!(c.on_send(t, 2), Some(Reason::Backlog));
++        // A clean send resets the streak.
++        c.stepped_down(t);
++        let t = t + Duration::from_secs(1);
++        assert_eq!(c.on_send(t, 2), None);
++        assert_eq!(c.on_send(t, 2), None);
++        assert_eq!(c.on_send(t, 0), None);
++        assert_eq!(c.on_send(t, 2), None);
++        assert_eq!(c.on_send(t, 2), None);
++        assert_eq!(c.on_send(t, 2), Some(Reason::Backlog));
++    }
++
++    #[test]
++    fn changes_are_spaced_by_the_gap() {
++        let mut c = Controller::new(7);
++        let t = t0();
++        assert_eq!(c.on_send(t, 3), Some(Reason::Queue));
++        c.stepped_down(t);
++        assert_eq!(c.on_send(t + Duration::from_millis(100), 3), None);
++        assert_eq!(
++            c.on_send(t + Duration::from_millis(250), 3),
++            Some(Reason::Queue)
++        );
++    }
++
++    #[test]
++    fn hold_then_climb() {
++        let mut c = Controller::new(7);
++        let t = t0();
++        assert!(c.may_step_up(t, 3));
++        c.stepped_down(t);
++        assert_eq!(c.hold(), Duration::from_secs(5));
++        assert!(!c.may_step_up(t + Duration::from_secs(4), 2));
++        assert!(c.may_step_up(t + Duration::from_secs(5), 2));
++    }
++
++    #[test]
++    fn relapse_doubles_the_hold_and_quiet_resets_it() {
++        let mut c = Controller::new(7);
++        let t = t0();
++        c.stepped_down(t);
++        c.stepped_down(t + Duration::from_secs(10));
++        assert_eq!(c.hold(), Duration::from_secs(10));
++        c.stepped_down(t + Duration::from_secs(20));
++        assert_eq!(c.hold(), Duration::from_secs(20));
++        c.stepped_down(t + Duration::from_secs(30));
++        c.stepped_down(t + Duration::from_secs(40));
++        c.stepped_down(t + Duration::from_secs(50));
++        assert_eq!(c.hold(), Duration::from_secs(60));
++        assert!(!c.may_step_up(t + Duration::from_secs(109), 2));
++        assert!(c.may_step_up(t + Duration::from_secs(110), 2));
++        // Quiet for the relapse window: back to the base hold.
++        c.stepped_down(t + Duration::from_secs(200));
++        assert_eq!(c.hold(), Duration::from_secs(5));
++    }
++
++    #[test]
++    fn max_level_is_a_ceiling() {
++        let mut c = Controller::new(4);
++        let t = t0();
++        assert!(c.may_step_up(t, 3));
++        assert!(!c.may_step_up(t, 4));
++        c.set_max_level(7);
++        assert!(c.may_step_up(t, 4));
++    }
++
++    #[test]
++    fn hold_can_be_tuned_or_turned_off() {
++        let t = t0();
++        let mut c = Controller::with_tuning(7, Tuning::DEFAULT.with_hold(Duration::ZERO));
++        c.stepped_down(t);
++        c.stepped_down(t);
++        assert_eq!(c.hold(), Duration::ZERO);
++        assert!(c.may_step_up(t + Duration::from_millis(250), 2));
++        let mut c = Controller::with_tuning(7, Tuning::DEFAULT.with_hold(Duration::from_secs(90)));
++        c.stepped_down(t);
++        c.stepped_down(t + Duration::from_secs(1));
++        assert_eq!(c.hold(), Duration::from_secs(90));
++    }
++
++    #[test]
++    fn not_proactive_leaves_the_backlog_alone() {
++        let mut c = Controller::with_tuning(
++            7,
++            Tuning {
++                proactive: false,
++                ..Tuning::DEFAULT
++            },
++        );
++        let t = t0();
++        for _ in 0..5 {
++            assert_eq!(c.on_send(t, 4), None);
++        }
++        // PipeWire's own step down still starts the hold.
++        c.stepped_down(t);
++        assert!(!c.may_step_up(t + Duration::from_secs(4), 2));
++    }
++
++    #[test]
++    fn permissive_tuning_has_no_holds() {
++        let mut c = Controller::with_tuning(7, Tuning::PERMISSIVE);
++        let t = t0();
++        c.stepped_down(t);
++        assert!(c.may_step_up(t, 2));
++        assert_eq!(c.on_send(t, 3), Some(Reason::Queue));
++    }
++}
+diff --git a/crates/spa-codec-aptx-adaptive/src/caps.rs b/crates/spa-codec-aptx-adaptive/src/caps.rs
+index 0f3a524..98f5d05 100644
+--- a/crates/spa-codec-aptx-adaptive/src/caps.rs
++++ b/crates/spa-codec-aptx-adaptive/src/caps.rs
+@@ -74,6 +74,101 @@ const fn r2_data(features: u32) -> [u8; R2_DATA_END - APTX_DATA] {
+ 
+ const LL0_MIN: u8 = 0x50;
+ 
++/// Body bytes 8..=11: the time-to-play targets (2 ms units) for LL0, LL1, HQ and TWS.
++const TTP_FIRST: usize = 8;
++const TTP_HQ: usize = 10;
++const TTP_LAST: usize = 11;
++
++pub const TTP_VAR: &str = "APTX_ADAPTIVE_TTP";
++pub const TTP_HQ_MS_VAR: &str = "APTX_ADAPTIVE_TTP_HQ_MS";
++
++/// Where the time-to-play targets in the configuration come from.
++///
++/// The defaults are the ones a phone sends (HQ 200 ms). A sink advertises its own in its
++/// capabilities (the Bose QC Ultra 2: HQ 400 ms), and a longer target gives a lossy link
++/// more time to retransmit before the sink runs dry. `APTX_ADAPTIVE_TTP=sink` echoes the
++/// sink's four targets (LL0 never below [`LL0_MIN`]); `APTX_ADAPTIVE_TTP_HQ_MS=<ms>` then
++/// sets the HQ target outright (2..=510 ms, even). Both are read when the configuration
++/// is selected, like the source type.
++#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
++pub struct TtpPolicy {
++    pub from_sink: bool,
++    pub hq_ms: Option<u16>,
++}
++
++impl TtpPolicy {
++    /// # Errors
++    /// A value that is neither `default` nor `sink`, or an HQ target outside 2..=510 ms.
++    pub fn from_env(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<Self, String> {
++        let from_sink = match var(TTP_VAR) {
++            None => false,
++            Some(v) => match v
++                .to_str()
++                .unwrap_or("")
++                .trim()
++                .to_ascii_lowercase()
++                .as_str()
++            {
++                "" | "default" => false,
++                "sink" => true,
++                other => return Err(format!("{TTP_VAR}={other} is not default/sink")),
++            },
++        };
++        let hq_ms = match var(TTP_HQ_MS_VAR) {
++            None => None,
++            Some(v) => {
++                let t = v.to_str().unwrap_or("").trim();
++                if t.is_empty() {
++                    None
++                } else {
++                    Some(
++                        t.parse::<u16>()
++                            .ok()
++                            .filter(|ms| (2..=510).contains(ms))
++                            .ok_or_else(|| format!("{TTP_HQ_MS_VAR}={t} is not 2..=510"))?,
++                    )
++                }
++            }
++        };
++        Ok(Self { from_sink, hq_ms })
++    }
++
++    fn is_default(self) -> bool {
++        !self.from_sink && self.hq_ms.is_none()
++    }
++
++    /// Rewrites the targets in `config` from the sink's capabilities (`sink`, the same
++    /// layout) and the HQ override. A zero in the sink's targets keeps the default.
++    fn apply(self, config: &mut [u8], sink: &[u8]) {
++        if self.from_sink {
++            for i in TTP_FIRST..=TTP_LAST {
++                if let (Some(dst), Some(&src)) = (config.get_mut(i), sink.get(i))
++                    && src != 0
++                {
++                    *dst = src;
++                }
++            }
++            if let Some(ll0) = config.get_mut(TTP_FIRST) {
++                *ll0 = (*ll0).max(LL0_MIN);
++            }
++        }
++        if let (Some(ms), Some(hq)) = (self.hq_ms, config.get_mut(TTP_HQ)) {
++            *hq = u8::try_from(ms / 2).unwrap_or(u8::MAX).max(1);
++        }
++    }
++}
++
++fn ttp_policy() -> TtpPolicy {
++    match TtpPolicy::from_env(|k| std::env::var_os(k)) {
++        Ok(p) => p,
++        Err(e) => {
++            use std::io::Write as _;
++            let _ = writeln!(std::io::stderr(), "aptx-adaptive: {e} (ignored)");
++            TtpPolicy::default()
++        }
++    }
++}
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum CapsError {
+     /// Too short or malformed (`-EINVAL`).
+@@ -245,7 +340,7 @@ fn select_config_with(
+         SOURCE_TYPE_HOST
+     };
+     let rate = rate | source_type;
+-    let config = match caps.decoder_level() {
++    let mut config = match caps.decoder_level() {
+         DecoderLevel::R2 => {
+             // The supported-features low byte comes from the source. A zero low byte
+             // makes some sinks restart their firmware on SetConfiguration: the Bose QC
+@@ -270,6 +365,21 @@ fn select_config_with(
+             c
+         }
+     };
++    let ttp = ttp_policy();
++    if !ttp.is_default() {
++        ttp.apply(&mut config, caps.0);
++        use std::io::Write as _;
++        let t = &config[TTP_FIRST..=TTP_LAST];
++        let _ = writeln!(
++            std::io::stderr(),
++            "aptx-adaptive: ttp ll0={}ms ll1={}ms hq={}ms tws={}ms ({})",
++            u16::from(t[0]) * 2,
++            u16::from(t[1]) * 2,
++            u16::from(t[2]) * 2,
++            u16::from(t[3]) * 2,
++            if ttp.from_sink { "sink" } else { "override" }
++        );
++    }
+     Ok(config)
+ }
+ 
+@@ -324,6 +434,56 @@ pub fn check_stream(config: &[u8], stream: &PcmStream) -> Result<Config, CapsErr
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++
++    /// The sink's targets replace the defaults byte for byte (LL0 floored), and the HQ
++    /// override lands in byte 10 in 2 ms units.
++    #[test]
++    fn ttp_policy_rewrites_targets() {
++        let mut config = vec![0u8; 27];
++        config[8..14].copy_from_slice(&TTP_DEFAULTS);
++        let mut sink = vec![0u8; 27];
++        sink[8..14].copy_from_slice(&[0x37, 0x6a, 0xc8, 0x7d, 0x64, 0x7d]);
++        TtpPolicy::default().apply(&mut config, &sink);
++        assert_eq!(config[8..14], TTP_DEFAULTS);
++        TtpPolicy {
++            from_sink: true,
++            hq_ms: None,
++        }
++        .apply(&mut config, &sink);
++        assert_eq!(config[8..14], [LL0_MIN, 0x6a, 0xc8, 0x7d, 0xff, 0xff]);
++        TtpPolicy {
++            from_sink: false,
++            hq_ms: Some(300),
++        }
++        .apply(&mut config, &sink);
++        assert_eq!(config[8..14], [LL0_MIN, 0x6a, 150, 0x7d, 0xff, 0xff]);
++    }
++
++    #[test]
++    fn ttp_policy_from_env() {
++        let env = |m: &[(&str, &str)]| {
++            let m: Vec<(String, String)> = m
++                .iter()
++                .map(|(k, v)| (k.to_string(), v.to_string()))
++                .collect();
++            move |k: &str| {
++                m.iter()
++                    .find(|(n, _)| n == k)
++                    .map(|(_, v)| std::ffi::OsString::from(v))
++            }
++        };
++        assert_eq!(TtpPolicy::from_env(env(&[])), Ok(TtpPolicy::default()));
++        assert_eq!(
++            TtpPolicy::from_env(env(&[(TTP_VAR, "sink"), (TTP_HQ_MS_VAR, "400")])),
++            Ok(TtpPolicy {
++                from_sink: true,
++                hq_ms: Some(400)
++            })
++        );
++        assert!(TtpPolicy::from_env(env(&[(TTP_VAR, "always")])).is_err());
++        assert!(TtpPolicy::from_env(env(&[(TTP_HQ_MS_VAR, "600")])).is_err());
++        assert!(TtpPolicy::from_env(env(&[(TTP_HQ_MS_VAR, "0")])).is_err());
++    }
+     use crate::fixtures::{PX7_S2E, PX7_S2E_CONFIG};
+ 
+     const SETUP_PREFS: usize = 20;
+diff --git a/crates/spa-codec-aptx-adaptive/src/dev.rs b/crates/spa-codec-aptx-adaptive/src/dev.rs
+index c7455c8..821703a 100644
+--- a/crates/spa-codec-aptx-adaptive/src/dev.rs
++++ b/crates/spa-codec-aptx-adaptive/src/dev.rs
+@@ -10,6 +10,9 @@ pub const REPLAY_VAR: &str = "APTX_ADAPTIVE_REPLAY";
+ pub const SCMST_VAR: &str = "APTX_ADAPTIVE_SCMST";
+ pub const SCMST_BYTE_VAR: &str = "APTX_ADAPTIVE_SCMST_BYTE";
+ pub const HEADROOM_VAR: &str = "APTX_ADAPTIVE_HEADROOM_DB";
++pub const MAX_LEVEL_VAR: &str = "APTX_ADAPTIVE_MAX_LEVEL";
++pub const ABR_VAR: &str = "APTX_ADAPTIVE_ABR";
++pub const ABR_HOLD_VAR: &str = "APTX_ADAPTIVE_ABR_HOLD_MS";
+ 
+ /// SCMS-T copy-free header (Bluetooth Assigned Numbers, A/V content protection, note 3).
+ pub const SCMST_COPY_FREE: u8 = 0x02;
+@@ -31,6 +34,14 @@ pub struct Options {
+     pub start_level: Option<u8>,
+     /// Digital headroom scale in Q16 (65536 = 1.0, 58409 ≈ -1.0 dB).
+     pub headroom_scale: Option<i64>,
++    /// The ladder never climbs above this level (2..=7); an HQ pin is clamped to it.
++    pub max_level: Option<u8>,
++    /// Proactive adaptation from the send backlog ([`crate::abr`]). `APTX_ADAPTIVE_ABR=0`
++    /// turns it off, leaving PipeWire's socket-full rule.
++    pub abr: bool,
++    /// The base hold on climbing after a step down, in ms (`APTX_ADAPTIVE_ABR_HOLD_MS`);
++    /// 0 is no hold. `None` is the controller's default.
++    pub abr_hold_ms: Option<u64>,
+ }
+ 
+ impl Default for Options {
+@@ -42,6 +53,9 @@ impl Default for Options {
+             pin_level: None,
+             start_level: None,
+             headroom_scale: None,
++            max_level: None,
++            abr: true,
++            abr_hold_ms: None,
+         }
+     }
+ }
+@@ -66,10 +80,38 @@ impl Options {
+             }
+             None => None,
+         };
++        let max_level = match var(MAX_LEVEL_VAR) {
++            Some(v) => {
++                let s = v.to_str().unwrap_or("").trim();
++                Some(
++                    s.parse::<u8>()
++                        .ok()
++                        .filter(|l| (2..=7).contains(l))
++                        .ok_or_else(|| format!("{MAX_LEVEL_VAR}={s} is not 2..=7"))?,
++                )
++            }
++            None => None,
++        };
++        let abr = !var(ABR_VAR).is_some_and(|v| v == "0");
++        let abr_hold_ms = match var(ABR_HOLD_VAR) {
++            Some(v) => {
++                let s = v.to_str().unwrap_or("").trim();
++                Some(
++                    s.parse::<u64>()
++                        .ok()
++                        .filter(|ms| *ms <= 600_000)
++                        .ok_or_else(|| format!("{ABR_HOLD_VAR}={s} is not 0..=600000"))?,
++                )
++            }
++            None => None,
++        };
+         if !cfg!(feature = "dev-replay") {
+             return Ok(Self {
+                 drift_log,
+                 headroom_scale,
++                max_level,
++                abr,
++                abr_hold_ms,
+                 ..Self::default()
+             });
+         }
+@@ -92,6 +134,9 @@ impl Options {
+             pin_level: None,
+             start_level: None,
+             headroom_scale,
++            max_level,
++            abr,
++            abr_hold_ms,
+         })
+     }
+ 
+@@ -116,6 +161,15 @@ impl Options {
+                 parts.push(format!("headroom: -{db:.1} dB"));
+             }
+         }
++        if let Some(level) = self.max_level {
++            parts.push(format!("max level: {level}"));
++        }
++        if !self.abr {
++            parts.push("adaptation: socket-full only".to_string());
++        }
++        if let Some(ms) = self.abr_hold_ms {
++            parts.push(format!("climb hold: {ms} ms"));
++        }
+         (!parts.is_empty()).then(|| format!("aptx-adaptive: {}", parts.join("; ")))
+     }
+ }
+diff --git a/crates/spa-codec-aptx-adaptive/src/lib.rs b/crates/spa-codec-aptx-adaptive/src/lib.rs
+index 41b42b8..7b627d3 100644
+--- a/crates/spa-codec-aptx-adaptive/src/lib.rs
++++ b/crates/spa-codec-aptx-adaptive/src/lib.rs
+@@ -2,6 +2,7 @@
+ //!
+ //! C ABI glue for the plugin; codec behaviour lives in `caps` and `session`.
+ 
++mod abr;
+ #[cfg(test)]
+ #[path = "../../aptx-adaptive/tests/support/alloc_count.rs"]
+ mod alloc_count;
+diff --git a/crates/spa-codec-aptx-adaptive/src/session.rs b/crates/spa-codec-aptx-adaptive/src/session.rs
+index 352a989..639f3bb 100644
+--- a/crates/spa-codec-aptx-adaptive/src/session.rs
++++ b/crates/spa-codec-aptx-adaptive/src/session.rs
+@@ -12,7 +12,9 @@ use std::fmt::Write as _;
+ use std::io::Write as _;
+ use std::path::Path;
+ use std::sync::atomic::{AtomicU8, Ordering};
++use std::time::Instant;
+ 
++use crate::abr::{Controller, Reason, Tuning};
+ use crate::dev::{AnyCore, Options, Replay};
+ use crate::drift::Drift;
+ 
+@@ -268,6 +270,10 @@ pub struct Session<C> {
+     st0_seeded: bool,
+     /// Headroom scale in Q16 (65536 = 1.0, 58409 ≈ -1.0 dB).
+     headroom_scale: i64,
++    /// Proactive adaptation and the ceiling on the ladder (see [`crate::abr`]).
++    ctl: Controller,
++    /// Why the last level request was made, for the log line when it lands.
++    why: &'static str,
+ }
+ 
+ /// `reduce_bitpool` never goes below this level (§7L); level 1 is treated as 2 anyway.
+@@ -293,10 +299,11 @@ fn level_rows(config: Config, row: Row, budget: usize) -> impl Iterator<Item = R
+     })
+ }
+ 
+-/// The info line for a level change, e.g. `aptx-adaptive: level 3 -> 2 (364k -> 318k)`.
+-pub fn level_line(from: (u8, u32), to: (u8, u32)) -> crate::drift::LineBuf {
++/// The info line for a level change, e.g.
++/// `aptx-adaptive: level 3 -> 2 (364k -> 318k) reason=queue`. An empty `why` is left off.
++pub fn level_line(from: (u8, u32), to: (u8, u32), why: &str) -> crate::drift::LineBuf {
+     let mut line = crate::drift::LineBuf::new();
+-    let _ = writeln!(
++    let _ = write!(
+         line,
+         "aptx-adaptive: level {} -> {} ({}k -> {}k)",
+         from.0,
+@@ -304,6 +311,10 @@ pub fn level_line(from: (u8, u32), to: (u8, u32)) -> crate::drift::LineBuf {
+         from.1 / 1000,
+         to.1 / 1000
+     );
++    if !why.is_empty() {
++        let _ = write!(line, " reason={why}");
++    }
++    let _ = writeln!(line);
+     line
+ }
+ 
+@@ -313,7 +324,7 @@ impl Session<Encoder> {
+     #[cfg(test)]
+     pub fn new(level: DecoderLevel, profile: Profile, mtu: usize) -> Result<Self, SessionError> {
+         let stream = Stream::new(config(level, profile), budget(mtu))?;
+-        Self::with_stream(stream, mtu)
++        Self::with_stream(stream, mtu).map(Self::permissive)
+     }
+ }
+ 
+@@ -332,7 +343,14 @@ impl Session<AnyCore> {
+         // Profile level policy, set per card profile by the service environment.
+         // HD pins the top row and refuses to step (quality over latency);
+         // adaptive starts low and climbs as the link allows.
+-        let pin = opts.pin_level.filter(|l| (2..=7).contains(l));
++        let max_level = opts
++            .max_level
++            .unwrap_or(MAX_LEVEL)
++            .clamp(MIN_LEVEL, MAX_LEVEL);
++        let pin = opts
++            .pin_level
++            .filter(|l| (2..=7).contains(l))
++            .map(|l| l.min(max_level));
+         // A pinned profile opens on its row rather than stepping to it at the
+         // first packet: the ladder then never moves at all.
+         let row = match pin {
+@@ -393,6 +411,14 @@ impl Session<AnyCore> {
+                 s.stream.apply_level_now();
+             }
+         }
++        let mut tuning = Tuning {
++            proactive: opts.abr,
++            ..Tuning::DEFAULT
++        };
++        if let Some(ms) = opts.abr_hold_ms {
++            tuning = tuning.with_hold(std::time::Duration::from_millis(ms));
++        }
++        s.ctl = Controller::with_tuning(max_level, tuning);
+         s.scmst = opts.scmst;
+         s.drift_log = opts.drift_log;
+         s.headroom_scale = opts.headroom_scale.unwrap_or(65536);
+@@ -444,9 +470,17 @@ impl<C: Core> Session<C> {
+             st0_ts_us: monotonic_seed(),
+             st0_seeded: false,
+             headroom_scale: 65536,
++            ctl: Controller::new(MAX_LEVEL),
++            why: "",
+         })
+     }
+ 
++    #[cfg(test)]
++    fn permissive(mut self) -> Self {
++        self.ctl = Controller::with_tuning(MAX_LEVEL, crate::abr::Tuning::PERMISSIVE);
++        self
++    }
++
+     #[cfg(test)]
+     pub fn level(&self) -> u8 {
+         self.stream.level()
+@@ -458,8 +492,9 @@ impl<C: Core> Session<C> {
+         match pin {
+             Some(level) => {
+                 self.abr = false;
+-                if self.stream.request_level(level) {
++                if self.stream.request_level(level.min(self.ctl.max_level())) {
+                     // Lands at the next packet boundary (encode applies it).
++                    self.why = "pinned";
+                 }
+             }
+             None => self.abr = true,
+@@ -483,6 +518,19 @@ impl<C: Core> Session<C> {
+     /// # Errors
+     /// `Unsupported` for a replay session, which can't change level.
+     pub fn step_level(&mut self, down: bool) -> Result<u8, SessionError> {
++        let why = if down {
++            Reason::SocketFull
++        } else {
++            Reason::Drained
++        };
++        self.step_level_at(down, Instant::now(), why)
++    }
++
++    /// [`Session::step_level`] at a given time, for a given reason. PipeWire's own rules
++    /// (`down` on a full socket, up once a second while the backlog is empty) and the
++    /// controller's both come through here, so the hold after a step down gates every climb
++    /// and the ceiling (`APTX_ADAPTIVE_MAX_LEVEL`) binds every rule.
++    fn step_level_at(&mut self, down: bool, now: Instant, why: Reason) -> Result<u8, SessionError> {
+         if !self.abr {
+             return Err(SessionError::Unsupported);
+         }
+@@ -490,9 +538,13 @@ impl<C: Core> Session<C> {
+             .stream
+             .pending_level()
+             .unwrap_or_else(|| self.stream.level());
++        if !down && !self.ctl.may_step_up(now, from) {
++            return Ok(from);
++        }
+         let Some(cur) = self.stream.level_row(from) else {
+             return Ok(from);
+         };
++        let max_level = self.ctl.max_level();
+         let mut next = |l: u8| -> Option<Option<u8>> {
+             let row = self.stream.level_row(l)?;
+             if row.bitrate != cur.bitrate {
+@@ -506,9 +558,19 @@ impl<C: Core> Session<C> {
+         let found = if down {
+             (MIN_LEVEL..from).rev().find_map(&mut next)
+         } else {
+-            (from + 1..=MAX_LEVEL).find_map(&mut next)
++            (from + 1..=max_level).find_map(&mut next)
+         };
+         let stored = found.flatten().filter(|&l| self.stream.request_level(l));
++        if stored.is_some() {
++            self.why = why.as_str();
++        }
++        // A step down is a signal about the link whether or not a lower row exists: at the
++        // floor it still lengthens the hold on climbing back.
++        if down {
++            self.ctl.stepped_down(now);
++        } else if stored.is_some() {
++            self.ctl.stepped_up(now);
++        }
+         if self.hold_level_if_switching() {
+             return Ok(DEFAULT_LEVEL);
+         }
+@@ -516,11 +578,17 @@ impl<C: Core> Session<C> {
+             return Ok(from);
+         };
+         if self.stream.apply_level_now() {
+-            self.log_level();
++            self.log_level(self.why);
+         }
+         Ok(l)
+     }
+ 
++    /// The controller's tunables, for tests.
++    #[cfg(test)]
++    pub fn controller(&self) -> &Controller {
++        &self.ctl
++    }
++
+     /// §7L: a level request waits while an HQ↔LL switch is in progress. Returns whether one
+     /// is.
+     fn hold_level_if_switching(&mut self) -> bool {
+@@ -619,13 +687,13 @@ impl<C: Core> Session<C> {
+ 
+     /// Logs a level change at info: one write(2), no allocation, like the drift line. An
+     /// HQ↔LL switch (which resets the level to 3) isn't a level change and isn't logged here.
+-    fn log_level(&mut self) {
++    fn log_level(&mut self, why: &str) {
+         let now = (self.stream.level(), self.stream.row().bitrate);
+         if now == self.logged.1 {
+             return;
+         }
+         if !cfg!(test) && self.logged.0 == self.profile() {
+-            let _ = std::io::stderr().write(level_line(self.logged.1, now).as_bytes());
++            let _ = std::io::stderr().write(level_line(self.logged.1, now, why).as_bytes());
+         }
+         self.logged = (self.profile(), now);
+     }
+@@ -666,20 +734,33 @@ impl<C: Core> Session<C> {
+             .unwrap_or(0)
+     }
+ 
+-    /// The per-packet bitrate rule lives in the stream loop (spec §5 step 7), and level
+-    /// changes come from `reduce_bitpool` / `increase_bitpool` ([`Session::step_level`]), so
+-    /// the backlog here is only logged.
+-    /// `media-sink.c` calls this right before each `send()`, which makes it the drift probe.
++    /// `media-sink.c` calls this right before each `send()` with the socket's unsent
++    /// bytes. It is the drift probe, and the input to the proactive adaptation in
++    /// [`crate::abr`]: a backlog that builds before the socket is full steps the level
++    /// down early, instead of waiting for PipeWire's `reduce_bitpool` on `EAGAIN`. Pinned
++    /// (HQ) and replay sessions only log.
+     pub fn abr_process(&mut self, unsent: usize) {
++        self.abr_process_at(unsent, Instant::now());
++    }
++
++    fn abr_process_at(&mut self, unsent: usize, now: Instant) {
+         let frames = self.packet_frames();
+         self.drift.on_send_log(
+-            std::time::Instant::now(),
++            now,
+             unsent,
+             frames,
+             self.drift_log,
+             self.refused,
+             self.stream.level(),
+         );
++        if !self.abr {
++            return;
++        }
++        let packet = RTP_HEADER_LEN + self.stream.row().packet_bytes;
++        let queued = unsent.div_ceil(packet);
++        if let Some(why) = self.ctl.on_send(now, queued) {
++            let _ = self.step_level_at(true, now, why);
++        }
+     }
+ 
+     /// Seed the ST0 time-to-play clock once, when the first packet is framed.
+@@ -784,7 +865,7 @@ impl<C: Core> Session<C> {
+         self.hold_level_if_switching();
+         let written = self.stream.push(&self.pcm, &mut dst[..room])?;
+         if written.is_some() {
+-            self.log_level();
++            self.log_level(self.why);
+         }
+         Ok(EncodeResult {
+             consumed: block,
+@@ -832,7 +913,7 @@ mod tests {
+ 
+     fn session_with(mtu: usize, budget: usize) -> Session<Fake> {
+         let stream = fake::stream(config(DecoderLevel::R1, Profile::Hq), budget).unwrap();
+-        let mut s = Session::with_stream(stream, mtu).unwrap();
++        let mut s = Session::with_stream(stream, mtu).unwrap().permissive();
+         s.fade = Fade::Steady;
+         s
+     }
+@@ -1365,6 +1446,85 @@ mod tests {
+         );
+     }
+ 
++    /// Proactive adaptation (`abr`): a backlog of three packets before a send steps the
++    /// level down with reason `queue`, before PipeWire's socket-full rule could fire; the
++    /// ladder then may not climb for the hold, and climbs once it has passed.
++    #[test]
++    fn backlog_steps_down_and_holds() {
++        use std::time::Duration;
++        let mut s = session();
++        s.ctl = Controller::new(MAX_LEVEL);
++        let t = Instant::now();
++        let packet = RTP_HEADER_LEN + s.stream.row().packet_bytes;
++        // Level 3 to start; an empty or one-deep backlog changes nothing.
++        s.abr_process_at(0, t);
++        s.abr_process_at(packet, t);
++        assert_eq!(s.level(), 3);
++        // Three packets queued: down at once.
++        s.abr_process_at(3 * packet, t);
++        assert_eq!(s.level(), 2);
++        assert_eq!(s.controller().hold(), Duration::from_secs(5));
++        // PipeWire's 1 s tick finds the socket drained, but the hold is on.
++        assert_eq!(
++            s.step_level_at(false, t + Duration::from_secs(1), Reason::Drained),
++            Ok(2)
++        );
++        assert_eq!(
++            s.step_level_at(false, t + Duration::from_secs(4), Reason::Drained),
++            Ok(2)
++        );
++        assert_eq!(
++            s.step_level_at(false, t + Duration::from_secs(5), Reason::Drained),
++            Ok(3)
++        );
++        // A relapse within the window: down again, and the hold doubles.
++        let t2 = t + Duration::from_secs(6);
++        for _ in 0..3 {
++            s.abr_process_at(2 * packet, t2);
++        }
++        assert_eq!(s.level(), 2);
++        assert_eq!(s.controller().hold(), Duration::from_secs(10));
++        assert_eq!(
++            s.step_level_at(false, t2 + Duration::from_secs(9), Reason::Drained),
++            Ok(2)
++        );
++        assert_eq!(
++            s.step_level_at(false, t2 + Duration::from_secs(10), Reason::Drained),
++            Ok(3)
++        );
++    }
++
++    /// A pinned session (HQ) ignores the backlog: the level is the user's choice.
++    #[test]
++    fn pinned_session_ignores_backlog() {
++        let mut s = session();
++        s.ctl = Controller::new(MAX_LEVEL);
++        s.set_level_policy(Some(4));
++        headers(&mut s, 1);
++        assert_eq!(s.level(), 4);
++        let packet = RTP_HEADER_LEN + s.stream.row().packet_bytes;
++        s.abr_process_at(4 * packet, Instant::now());
++        assert_eq!(s.level(), 4);
++        // Back to adaptive: the backlog counts again.
++        s.set_level_policy(None);
++        s.abr_process_at(4 * packet, Instant::now());
++        assert_eq!(s.level(), 3);
++    }
++
++    /// `APTX_ADAPTIVE_MAX_LEVEL` caps every climb, and an HQ pin above it.
++    #[test]
++    fn max_level_caps_the_ladder() {
++        let mut s = session();
++        s.ctl.set_max_level(3);
++        assert_eq!(s.step_level(false), Ok(3));
++        assert_eq!(s.step_level(true), Ok(2));
++        assert_eq!(s.step_level(false), Ok(3));
++        assert_eq!(s.step_level(false), Ok(3));
++        s.set_level_policy(Some(4));
++        headers(&mut s, 1);
++        assert_eq!(s.level(), 3);
++    }
++
+     /// `reduce_bitpool` / `increase_bitpool` on R1 HQ (§7L): one level per call between 2
+     /// and 4. 4–7 share a row, so 4 is the ceiling. Called between packets (as media-sink
+     /// does), the new row is used by the very next packet.
+@@ -1520,11 +1680,16 @@ mod tests {
+ 
+     #[test]
+     fn level_log_line() {
+-        let line = level_line((3, 364_000), (2, 318_000));
++        let line = level_line((3, 364_000), (2, 318_000), "");
+         assert_eq!(
+             line.as_bytes(),
+             b"aptx-adaptive: level 3 -> 2 (364k -> 318k)\n"
+         );
++        let line = level_line((5, 427_000), (4, 364_000), "queue");
++        assert_eq!(
++            line.as_bytes(),
++            b"aptx-adaptive: level 5 -> 4 (427k -> 364k) reason=queue\n"
++        );
+     }
+ 
+     /// A level change on the data thread doesn't allocate: the call, the packet that applies
+@@ -1543,7 +1708,7 @@ mod tests {
+                 while !s.encode(&src, &mut buf).unwrap().flush {}
+                 s.start_encode(&mut buf, 0, 0).unwrap();
+             }
+-            std::hint::black_box(level_line((3, 364_000), (2, 318_000)));
++            std::hint::black_box(level_line((3, 364_000), (2, 318_000), "queue"));
+         });
+         assert_eq!(count, 0);
+         assert_eq!(s.level(), 3);
+diff --git a/crates/spa-codec-aptx-adaptive/tests/dlopen.rs b/crates/spa-codec-aptx-adaptive/tests/dlopen.rs
+index a54c17f..b6ca923 100644
+--- a/crates/spa-codec-aptx-adaptive/tests/dlopen.rs
++++ b/crates/spa-codec-aptx-adaptive/tests/dlopen.rs
+@@ -506,6 +506,13 @@ fn invalid_rate_masks_and_r1_non48_are_rejected() {
+ 
+ #[test]
+ fn new_rate_encode_consumes_only_fixed_whole_frame_blocks() {
++    if std::env::var_os(SLOT_CHILD_VAR).is_none() {
++        run_child(
++            "new_rate_encode_consumes_only_fixed_whole_frame_blocks",
++            NO_HOLD,
++        );
++        return;
++    }
+     let l = load();
+     for (rate, block) in [(44_100, 352), (96_000, 768)] {
+         let (_, mut config) = select_preferred(l.codec, &r2_caps(0x38, 0), Some(rate));
+@@ -568,10 +575,19 @@ fn new_rate_encode_consumes_only_fixed_whole_frame_blocks() {
+             l.codec.deinit.unwrap()(data);
+         }
+     }
++    std::process::exit(SLOT_CHILD_OK);
+ }
+ 
++const NO_HOLD: &[(&str, &str)] = &[("APTX_ADAPTIVE_ABR_HOLD_MS", "0")];
++
++/// The ladder's own contract (reduce, then increase, step at once) holds with the climb
++/// hold off; with it on, see [`increase_is_held_after_reduce`].
+ #[test]
+ fn new_rate_abr_callbacks_preserve_fixed_blocks() {
++    if std::env::var_os(SLOT_CHILD_VAR).is_none() {
++        run_child("new_rate_abr_callbacks_preserve_fixed_blocks", NO_HOLD);
++        return;
++    }
+     let l = load();
+     for (rate, block, periods) in [
+         (44_100, 352, [837u16, 1102, 837, 661, 529, 661, 837]),
+@@ -619,6 +635,7 @@ fn new_rate_abr_callbacks_preserve_fixed_blocks() {
+             l.codec.deinit.unwrap()(data);
+         }
+     }
++    std::process::exit(SLOT_CHILD_OK);
+ }
+ 
+ #[test]
+@@ -1421,6 +1438,10 @@ fn init_returns_null_and_sets_errno_on_rejected_stream() {
+ 
+ #[test]
+ fn bitpool_callbacks_step_the_level() {
++    if std::env::var_os(SLOT_CHILD_VAR).is_none() {
++        run_child("bitpool_callbacks_step_the_level", NO_HOLD);
++        return;
++    }
+     let l = load();
+     let c = l.codec;
+     for codec in [l.codec, l.ll] {
+@@ -1462,6 +1483,63 @@ fn bitpool_callbacks_step_the_level() {
+         assert_eq!(c.get_block_size.unwrap()(data), BLOCK_SIZE);
+         c.deinit.unwrap()(data);
+     }
++    std::process::exit(SLOT_CHILD_OK);
++}
++
++/// With the climb hold on (the default), `increase_bitpool` right after `reduce_bitpool`
++/// keeps the lower level, and `APTX_ADAPTIVE_MAX_LEVEL` caps the climb; the log line
++/// names the rule.
++#[test]
++fn increase_is_held_after_reduce() {
++    if std::env::var_os(SLOT_CHILD_VAR).is_none() {
++        let log = run_child("increase_is_held_after_reduce", &[]);
++        assert!(
++            log.contains("level 3 -> 2 (364k -> 318k) reason=socket-full"),
++            "{log}"
++        );
++        let log = run_child(
++            "increase_is_held_after_reduce",
++            &[
++                ("APTX_ADAPTIVE_MAX_LEVEL", "3"),
++                ("APTX_ADAPTIVE_ABR_HOLD_MS", "0"),
++            ],
++        );
++        assert!(log.contains("max level: 3"), "{log}");
++        assert!(log.contains("reason=drained"), "{log}");
++        return;
++    }
++    let l = load();
++    let c = l.codec;
++    let mut config = PX7_S2E_CONFIG;
++    let info = validated_info(c, &config);
++    let data = init(c, &mut config, &info);
++    assert!(!data.is_null());
++    let reduce = c.reduce_bitpool.unwrap();
++    let increase = c.increase_bitpool.unwrap();
++    let capped = std::env::var_os("APTX_ADAPTIVE_MAX_LEVEL").is_some();
++    // SAFETY: data from init, valid until deinit.
++    unsafe {
++        let packet = |seq: u16| {
++            let mut out = [0u8; 1024];
++            let hdr = c.start_encode.unwrap()(data, out.as_mut_ptr().cast(), out.len(), seq, 0);
++            assert_eq!(hdr, 12);
++            let (written, _) = encode_until_flush(c, data, &mut out[12..], 8);
++            assert_eq!(written, 656);
++        };
++        packet(0);
++        assert_eq!(reduce(data), 2);
++        packet(1);
++        if capped {
++            assert_eq!(increase(data), 3);
++            packet(2);
++            assert_eq!(increase(data), 3);
++        } else {
++            assert_eq!(increase(data), 2);
++            assert_eq!(increase(data), 2);
++        }
++        c.deinit.unwrap()(data);
++    }
++    std::process::exit(SLOT_CHILD_OK);
+ }
+ 
+ #[test]

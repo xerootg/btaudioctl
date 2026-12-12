@@ -45,9 +45,12 @@ else
 	work=${XDG_CACHE_HOME:-$HOME/.cache}/btaudioctl/aptx-plugin
 fi
 upstream=https://github.com/AKS-Logic/aptx-adaptive-linux
-# Pinned: the ABI patch below is written against this commit.
+# Pinned: the patches below are written against this commit, in this order.
 commit=f21ecec771c5b415b959c67e93aa5ed9f91ab7c7
-abi_patch=$here/patches/aptx-adaptive-linux-pipewire-1.6-abi.patch
+patches=(
+	"$here/patches/aptx-adaptive-linux-pipewire-1.6-abi.patch" # PipeWire 1.6 codec ABI
+	"$here/patches/aptx-adaptive-linux-abr.patch"              # proactive adaptation, max level, TTP knobs
+)
 
 config_home=${XDG_CONFIG_HOME:-$HOME/.config}
 data_home=${XDG_DATA_HOME:-$HOME/.local/share}
@@ -96,8 +99,10 @@ git -C "$work/src" cat-file -e "$commit^{commit}" 2>/dev/null || git -C "$work/s
 git -C "$work/src" checkout -q --detach "$commit"
 git -C "$work/src" reset -q --hard
 git -C "$work/src" clean -qfd
-log "applying $(basename "$abi_patch") (PipeWire 1.6 codec ABI: version 16, no master-only fields)"
-patch -d "$work/src" -p1 --forward --silent < "$abi_patch" || die "ABI patch failed to apply"
+for p in "${patches[@]}"; do
+	log "applying $(basename "$p")"
+	patch -d "$work/src" -p1 --forward --silent < "$p" || die "$(basename "$p") failed to apply"
+done
 
 # ------------------------------------------------------------------ toolchain --
 need_rust=$(sed -n 's/^rust-version *= *"\([0-9.]*\)".*/\1/p' "$work/src/Cargo.toml" | head -1)
@@ -123,7 +128,10 @@ so=$work/src/target/release/libspa_codec_aptx_adaptive.so
 [[ -f $so ]] || die "build produced no $so"
 
 # -------------------------------------------------------------------- install --
-install -Dm644 "$so" "$dest"
+# Rename into place: a running WirePlumber keeps the old inode mapped, so a rebuild
+# never truncates the library under it. The new build loads on the next restart.
+install -Dm644 "$so" "$dest.new"
+mv -f "$dest.new" "$dest"
 echo "installed $dest"
 install -Dm644 "$work/src/wireplumber/aptx-adaptive-guard.lua" "$guard_script"
 install -Dm644 "$work/src/wireplumber/90-aptx-adaptive-guard.conf" "$guard_conf"
@@ -149,6 +157,11 @@ Environment=\"APTX_ADAPTIVE_HEADROOM_DB=1\"
 "
 for u in "${units[@]}"; do
 	f=$config_home/systemd/user/$u.d/aptx-adaptive.conf
+	# A rebuild keeps the settings btaudioctl has saved (timing, overrides, mode, ...).
+	if [[ -s $f && -z ${APTX_RESET_CONFIG:-} ]]; then
+		echo "kept $f (APTX_RESET_CONFIG=1 rewrites it; btaudioctl aptx edits it)"
+		continue
+	fi
 	mkdir -p "$(dirname "$f")"
 	printf '%s' "$body" > "$f"
 	echo "wrote $f"

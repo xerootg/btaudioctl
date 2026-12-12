@@ -13,6 +13,18 @@ All notable changes to btaudioctl are recorded here. The format follows
   including the mode-slot settings, icons and the "no mode active" state.
 - Mode slots carry their icon and settings; the tray shows "Custom" when the
   headset reports no active mode instead of "?".
+- aptX Adaptive adapts on the host side: a new contrib patch
+  (`aptx-adaptive-linux-abr.patch`) steps the bitrate down as soon as packets
+  back up in the Bluetooth socket, holds before climbing (doubling on relapse),
+  caps the ladder, and can send the headset its own time-to-play targets.
+  Knobs: `aptx max-level`, `adaptation`, `climb-hold`, `ttp`, `ttp-hq`;
+  `aptx mode adaptive`; a bitrate-cap submenu in the tray.
+
+### Changed
+
+- `install-user-plugin.sh` keeps an existing drop-in on re-run (the settings
+  btaudioctl saved) and swaps the library in by rename, so a rebuild never
+  truncates the copy a running WirePlumber has mapped.
 
 ## [0.1.0] - 2026-12-11
 

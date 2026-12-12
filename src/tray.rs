@@ -39,6 +39,10 @@ enum Msg {
         address: String,
         timing: Option<wp_config::Timing>,
     },
+    /// Cap the aptX Adaptive bitrate ladder (None = auto, the plugin's top level).
+    AptxMaxLevel {
+        level: Option<u8>,
+    },
     /// Restart WirePlumber and reconnect one headset so aptX settings take effect.
     AptxApply {
         address: String,
@@ -236,7 +240,53 @@ impl State {
         let addr2 = address.to_string();
         let active = self.audio_active();
         let enabled = !self.busy;
+        // Max bitrate level: auto, then the ladder from the top down.
+        let levels: Vec<Option<u8>> = std::iter::once(None)
+            .chain(wp_config::APTX_LEVELS.rev().map(Some))
+            .collect();
+        let level_selected = levels
+            .iter()
+            .position(|l| *l == cfg.max_level())
+            .unwrap_or(0);
+        let level_options: Vec<RadioItem> = levels
+            .iter()
+            .map(|l| RadioItem {
+                label: match l {
+                    None => "Auto (climb to the top)".into(),
+                    Some(l) => format!(
+                        "Level {l}{}",
+                        match l {
+                            7 => " (highest)",
+                            2 => " (lowest)",
+                            _ => "",
+                        }
+                    ),
+                },
+                enabled,
+                ..Default::default()
+            })
+            .collect();
+        let level_choices = levels.clone();
         vec![
+            SubMenu {
+                label: format!(
+                    "aptX Adaptive bitrate cap: {}",
+                    cfg.max_level()
+                        .map_or("auto".to_string(), |l| format!("level {l}"))
+                ),
+                icon_name: "audio-volume-high".into(),
+                submenu: vec![RadioGroup {
+                    selected: level_selected,
+                    select: Box::new(move |this: &mut Self, i| {
+                        let level = level_choices.get(i).copied().unwrap_or(None);
+                        let _ = this.tx.send(Msg::AptxMaxLevel { level });
+                    }),
+                    options: level_options,
+                }
+                .into()],
+                ..Default::default()
+            }
+            .into(),
             SubMenu {
                 label: format!(
                     "aptX Adaptive timing: {}{}",
@@ -851,6 +901,12 @@ pub async fn run(interval_secs: u64) -> Result<()> {
                                 cfg.set_default_timing(t);
                             }
                         }
+                        cfg.save().await
+                    }
+                    .await,
+                    Msg::AptxMaxLevel { level } => async {
+                        let mut cfg = wp_config::AptxConfig::load()?.unwrap_or_default();
+                        cfg.set_max_level(&level.map_or("auto".to_string(), |l| l.to_string()))?;
                         cfg.save().await
                     }
                     .await,

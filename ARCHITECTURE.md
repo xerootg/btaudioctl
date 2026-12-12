@@ -78,4 +78,11 @@ followed by `daemon-reload`; nothing restarts. Applying is the same two
 `doctor` actions (restart WirePlumber, reconnect) behind the same audio-active
 guard. The per-headset timing override uses the plugin's own
 `APTX_ADAPTIVE_SOURCE_TYPE_OVERRIDES` format; `APTX_ADAPTIVE_ST0` is handled
-as presence-only because the plugin reads it that way.
+as presence-only because the plugin reads it that way. The adaptation knobs
+(`max-level`, `adaptation`, `climb-hold`, `ttp`, `ttp-hq`) map one-to-one onto
+environment variables that btaudioctl's own patch adds to the plugin
+(`contrib/aptx-adaptive/patches/aptx-adaptive-linux-abr.patch`): the policy
+lives in the codec, where the backlog is visible per send, and btaudioctl only
+configures it. That is the rule for stack components btaudioctl replaces or
+patches: the component owns the real-time decision, btaudioctl owns the
+configuration surface and the diagnosis.

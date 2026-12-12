@@ -33,7 +33,11 @@ e.g. the QC Ultra 2nd Gen needs `host`):
 btaudioctl aptx                               # show settings and each headset's effective timing
 btaudioctl aptx timing <device> host          # source | host | default, per headset
 btaudioctl aptx default-timing source         # for headsets without an override
-btaudioctl aptx mode ll                       # hq | ll;  start-low on|off;  headroom <dB>;  drift-log on|off
+btaudioctl aptx mode ll                       # hq | ll | adaptive;  start-low on|off;  headroom <dB>;  drift-log on|off
+btaudioctl aptx max-level 5                   # auto | 2..7: cap the bitrate ladder when the top levels drop out
+btaudioctl aptx adaptation on                 # step down on backlog + hold before climbing (off: upstream's socket-full rule)
+btaudioctl aptx climb-hold 10000              # default | <ms> the ladder stays down after a step down
+btaudioctl aptx ttp sink                      # default | sink: time-to-play targets; ttp-hq <ms> overrides HQ's
 btaudioctl aptx --apply                       # restart WirePlumber + reconnect so changes take effect
 ```
 

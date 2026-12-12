@@ -118,8 +118,19 @@ enum AptxKnob {
     Timing { device: String, timing: String },
     /// Global timing for headsets without an override: source | host.
     DefaultTiming { timing: String },
-    /// Default profile: hq | ll.
+    /// Default profile: hq | ll | adaptive.
     Mode { mode: String },
+    /// Ceiling on the bitrate ladder: auto | 2..7. Lower it when a link drops out at the top bitrates.
+    MaxLevel { level: String },
+    /// Step the bitrate down as soon as packets back up, and hold before climbing: on | off
+    /// (off: only PipeWire's socket-full rule, as upstream).
+    Adaptation { state: String },
+    /// How long the bitrate stays down after a step down before it may climb: default | <ms> (0: no hold).
+    ClimbHold { hold: String },
+    /// Time-to-play targets sent to the headset: default (a phone's, HQ 200 ms) | sink (what it advertises).
+    Ttp { source: String },
+    /// HQ time-to-play target in ms, overriding either: default | 2..510. Longer buffers ride out more loss.
+    TtpHq { ms: String },
     /// Start at the lowest bitrate and ramp up: on | off.
     StartLow { state: String },
     /// Encoder headroom in dB, 0..12.
@@ -371,6 +382,26 @@ async fn main() -> Result<()> {
                 }
                 Some(AptxKnob::DriftLog { state }) => {
                     cfg.set_drift_log(parse_onoff(&state)?);
+                    true
+                }
+                Some(AptxKnob::MaxLevel { level }) => {
+                    cfg.set_max_level(&level)?;
+                    true
+                }
+                Some(AptxKnob::Adaptation { state }) => {
+                    cfg.set_adaptation(parse_onoff(&state)?);
+                    true
+                }
+                Some(AptxKnob::ClimbHold { hold }) => {
+                    cfg.set_climb_hold_ms(&hold)?;
+                    true
+                }
+                Some(AptxKnob::Ttp { source }) => {
+                    cfg.set_ttp(&source)?;
+                    true
+                }
+                Some(AptxKnob::TtpHq { ms }) => {
+                    cfg.set_ttp_hq_ms(&ms)?;
                     true
                 }
             };

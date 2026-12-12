@@ -550,6 +550,16 @@ const K_DRIFT: &str = "APTX_ADAPTIVE_DRIFT_LOG";
 const K_OVERRIDES: &str = "APTX_ADAPTIVE_SOURCE_TYPE_OVERRIDES";
 const K_THREE: &str = "APTX_ADAPTIVE_THREE_PROFILES";
 const K_SLOT: &str = "APTX_ADAPTIVE_SLOT";
+const K_MAX_LEVEL: &str = "APTX_ADAPTIVE_MAX_LEVEL";
+const K_ABR: &str = "APTX_ADAPTIVE_ABR";
+const K_ABR_HOLD: &str = "APTX_ADAPTIVE_ABR_HOLD_MS";
+const K_TTP: &str = "APTX_ADAPTIVE_TTP";
+const K_TTP_HQ: &str = "APTX_ADAPTIVE_TTP_HQ_MS";
+
+/// The aptX Adaptive bitrate ladder: level 2 (lowest) to 7 (highest). What each level
+/// carries depends on the link's sample rate and the sink's decoder; "auto" lets the
+/// plugin climb all the way.
+pub const APTX_LEVELS: std::ops::RangeInclusive<u8> = 2..=7;
 
 impl AptxConfig {
     pub fn dropin_path(unit: &str) -> Option<PathBuf> {
@@ -714,12 +724,103 @@ impl AptxConfig {
     }
     pub fn set_default_mode(&mut self, mode: &str) -> Result<()> {
         match mode.to_ascii_lowercase().as_str() {
-            m @ ("hq" | "ll") => {
+            m @ ("hq" | "ll" | "adaptive") => {
                 self.set(K_MODE, Some(m.to_string()));
                 Ok(())
             }
-            _ => anyhow::bail!("mode must be hq or ll"),
+            _ => anyhow::bail!("mode must be hq, ll or adaptive"),
         }
+    }
+    /// The ceiling on the bitrate ladder; `None` is "auto" (the plugin's top level).
+    pub fn max_level(&self) -> Option<u8> {
+        self.get(K_MAX_LEVEL)
+            .and_then(|v| v.parse().ok())
+            .filter(|l| APTX_LEVELS.contains(l))
+    }
+    /// `auto`, or a level in [`APTX_LEVELS`].
+    pub fn set_max_level(&mut self, level: &str) -> Result<()> {
+        let v = match level.to_ascii_lowercase().as_str() {
+            "auto" | "max" | "off" => None,
+            s => Some(
+                s.parse::<u8>()
+                    .ok()
+                    .filter(|l| APTX_LEVELS.contains(l))
+                    .with_context(|| {
+                        format!(
+                            "max level must be auto or {}..={}, got '{s}'",
+                            APTX_LEVELS.start(),
+                            APTX_LEVELS.end()
+                        )
+                    })?,
+            ),
+        };
+        self.set(K_MAX_LEVEL, v.map(|l| l.to_string()));
+        Ok(())
+    }
+    /// Proactive adaptation from the send backlog (on unless `APTX_ADAPTIVE_ABR=0`).
+    pub fn adaptation(&self) -> bool {
+        self.get(K_ABR) != Some("0")
+    }
+    pub fn set_adaptation(&mut self, on: bool) {
+        self.set(K_ABR, (!on).then(|| "0".to_string()));
+    }
+    /// How long the ladder stays down after a step down before it may climb, in ms;
+    /// `None` is the plugin's default (5000, doubling on relapse).
+    pub fn climb_hold_ms(&self) -> Option<u64> {
+        self.get(K_ABR_HOLD).and_then(|v| v.parse().ok())
+    }
+    /// `default`, or 0..=600000 ms (0: climb as soon as the socket drains).
+    pub fn set_climb_hold_ms(&mut self, hold: &str) -> Result<()> {
+        let v = match hold.to_ascii_lowercase().as_str() {
+            "default" | "auto" => None,
+            s => Some(
+                s.trim_end_matches("ms")
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|ms| *ms <= 600_000)
+                    .with_context(|| {
+                        format!("climb hold must be default or 0..=600000 ms, got '{s}'")
+                    })?,
+            ),
+        };
+        self.set(K_ABR_HOLD, v.map(|ms| ms.to_string()));
+        Ok(())
+    }
+    /// Where the time-to-play targets come from: `default` (a phone's) or `sink` (what
+    /// the headset advertises).
+    pub fn ttp(&self) -> &str {
+        match self.get(K_TTP) {
+            Some("sink") => "sink",
+            _ => "default",
+        }
+    }
+    pub fn set_ttp(&mut self, source: &str) -> Result<()> {
+        let v = match source.to_ascii_lowercase().as_str() {
+            "default" => None,
+            "sink" => Some("sink".to_string()),
+            s => anyhow::bail!("ttp must be default or sink, got '{s}'"),
+        };
+        self.set(K_TTP, v);
+        Ok(())
+    }
+    /// The HQ time-to-play target in ms, when overridden (2..=510).
+    pub fn ttp_hq_ms(&self) -> Option<u16> {
+        self.get(K_TTP_HQ).and_then(|v| v.parse().ok())
+    }
+    /// `default`, or 2..=510 ms (the plugin rounds to 2 ms).
+    pub fn set_ttp_hq_ms(&mut self, ms: &str) -> Result<()> {
+        let v = match ms.to_ascii_lowercase().as_str() {
+            "default" | "auto" => None,
+            s => Some(
+                s.trim_end_matches("ms")
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|ms| (2..=510).contains(ms))
+                    .with_context(|| format!("ttp-hq must be default or 2..=510 ms, got '{s}'"))?,
+            ),
+        };
+        self.set(K_TTP_HQ, v.map(|ms| ms.to_string()));
+        Ok(())
     }
     pub fn start_low(&self) -> bool {
         matches!(self.get(K_START_LOW), Some("1") | Some("true"))
@@ -796,6 +897,32 @@ impl AptxConfig {
             "drift log:       {}\n",
             if self.drift_log() { "on" } else { "off" }
         ));
+        out.push_str(&format!(
+            "adaptation:      {}\n",
+            if self.adaptation() {
+                "on (steps down on backlog, holds before climbing)"
+            } else {
+                "socket-full only (PipeWire's rule)"
+            }
+        ));
+        out.push_str(&format!(
+            "max level:       {}\n",
+            self.max_level()
+                .map_or("auto".to_string(), |l| l.to_string())
+        ));
+        out.push_str(&format!(
+            "climb hold:      {}\n",
+            self.climb_hold_ms().map_or(
+                "default (5 s, doubling on relapse)".to_string(),
+                |ms| format!("{ms} ms")
+            )
+        ));
+        out.push_str(&format!(
+            "ttp:             {}{}\n",
+            self.ttp(),
+            self.ttp_hq_ms()
+                .map_or(String::new(), |ms| format!(", hq {ms} ms"))
+        ));
         out
     }
 }
@@ -855,10 +982,43 @@ mod aptx_tests {
     }
 
     #[test]
+    fn adaptation_knobs_round_trip() {
+        let mut c = AptxConfig::parse(SAMPLE);
+        assert!(c.adaptation());
+        assert_eq!(c.max_level(), None);
+        assert_eq!(c.climb_hold_ms(), None);
+        assert_eq!(c.ttp(), "default");
+        assert!(c.set_max_level("5").is_ok());
+        assert_eq!(c.max_level(), Some(5));
+        assert!(c.set_max_level("9").is_err());
+        assert!(c.set_max_level("auto").is_ok());
+        assert_eq!(c.get(K_MAX_LEVEL), None);
+        c.set_adaptation(false);
+        assert_eq!(c.get(K_ABR), Some("0"));
+        c.set_adaptation(true);
+        assert_eq!(c.get(K_ABR), None);
+        assert!(c.set_climb_hold_ms("0").is_ok());
+        assert_eq!(c.climb_hold_ms(), Some(0));
+        assert!(c.set_climb_hold_ms("20s").is_err());
+        assert!(c.set_ttp("sink").is_ok());
+        assert!(c.set_ttp_hq_ms("400ms").is_ok());
+        assert_eq!((c.ttp(), c.ttp_hq_ms()), ("sink", Some(400)));
+        assert!(c.set_ttp_hq_ms("600").is_err());
+        assert!(c.set_ttp("always").is_err());
+        let status = c.render_status(true);
+        assert!(status.contains("max level:       auto"), "{status}");
+        assert!(
+            status.contains("ttp:             sink, hq 400 ms"),
+            "{status}"
+        );
+    }
+
+    #[test]
     fn validates_mode_and_headroom() {
         let mut c = AptxConfig::default();
         assert!(c.set_default_mode("HQ").is_ok());
         assert_eq!(c.default_mode(), Some("hq"));
+        assert!(c.set_default_mode("adaptive").is_ok());
         assert!(c.set_default_mode("ultra").is_err());
         assert!(c.set_headroom_db("1.5").is_ok());
         assert!(c.set_headroom_db("99").is_err());

@@ -61,6 +61,37 @@ journalctl --user -u wireplumber | grep 'aptx-adaptive: source-type'
 The same toggle is in the tray under the headset. `btaudioctl aptx` shows every knob; the drop-in
 it edits is `~/.config/systemd/user/wireplumber.service.d/aptx-adaptive.conf`.
 
+## If it plays but drops out (lost frames at the top bitrates)
+
+Upstream's plugin only lowers the bitrate when PipeWire reports the Bluetooth socket full
+(`EAGAIN`: four packets of backlog), and raises it every second the socket is empty. A link that
+loses packets on the air without ever filling the socket never trips that rule, so the ladder
+climbs to the top level and stays there while audio stutters; `journalctl --user -u wireplumber`
+shows no `level` lines at all during the dropouts. The ABR patch here makes the plugin adaptive on
+the host side too:
+
+* **backlog rule**: before every send the plugin looks at the unsent bytes (`abr_process`); three
+  packets queued, or two for three sends in a row, steps the level down at once
+  (`reason=queue` / `reason=backlog` in the log line).
+* **climb hold**: after any step down the ladder may not climb for 5 s; a relapse within 30 s
+  doubles the hold (cap 60 s), 30 s of quiet resets it. PipeWire's one-a-second climb then
+  arrives as `reason=drained`.
+* **ceiling**: `APTX_ADAPTIVE_MAX_LEVEL=2..7` caps the ladder (an HQ pin above it is clamped).
+* **time-to-play**: `APTX_ADAPTIVE_TTP=sink` sends the headset the targets it advertises instead
+  of a phone's defaults (the QC Ultra 2 asks for HQ 400 ms, the default is 200 ms), and
+  `APTX_ADAPTIVE_TTP_HQ_MS=<ms>` sets HQ's outright. A longer target is more buffer for
+  retransmission at the cost of lip-sync.
+* `APTX_ADAPTIVE_ABR=0` turns the backlog rule off (the hold still applies);
+  `APTX_ADAPTIVE_ABR_HOLD_MS=<ms>` changes the base hold (0: none, upstream's behaviour).
+
+All of it is a `btaudioctl aptx` knob (`max-level`, `adaptation`, `climb-hold`, `ttp`, `ttp-hq`)
+and the bitrate cap is in the tray; `--apply` when nothing is playing. To see it work:
+
+```sh
+btaudioctl aptx drift-log on && btaudioctl aptx --apply
+journalctl --user -fu wireplumber | grep -E 'aptx-adaptive: (level|ttp|drift)'
+```
+
 ## How it survives Ubuntu updates
 
 There is no DKMS for userspace, so the overlays use the two Debian mechanisms that exist for
@@ -96,6 +127,13 @@ the plugin from a standalone C program with 1.6.2's header: codec table, capabil
 pass-through of the stock aptX plugin all come out right, including under
 `MemoryDenyWriteExecute=yes` as WirePlumber runs.
 
+`patches/aptx-adaptive-linux-abr.patch` (applied after the ABI patch): the host-side adaptation
+described above, in a new `abr` module (a pure, clock-injected controller, unit-tested) wired into
+the session's `abr_process` / `reduce_bitpool` / `increase_bitpool` paths, the `MAX_LEVEL`, `ABR`,
+`ABR_HOLD_MS`, `TTP` and `TTP_HQ_MS` environment knobs, and the reason on every level log line.
+The plugin's own test suite (unit + `dlopen` through the C ABI) passes with it; the three ladder
+tests that assert upstream's immediate reduce/increase contract run with the hold off.
+
 `patches/pipewire-1.6.2-aptx-adaptive-minimal.patch` (30 lines, against Ubuntu's 1.6.2 tree):
 only the parts that make the HQ profile *exist*: the codec ids in `audio.h`, the rows in
 `type-info.h` (profiles are enumerated by codec id, so an id without a row is invisible), the
@@ -125,8 +163,7 @@ reconfiguration fails, and the endpoint/transport plumbing for the vendor codec.
 
 ## Status
 
-Built and verified offline on Ubuntu 26.04 with PipeWire 1.6.2-1ubuntu1.3, BlueZ 5.85-4ubuntu0.5,
-WirePlumber 0.5.13. Not yet tested on air with a headset: the upstream project has only ever been
-tried on a QC Ultra gen 1, so the first connection with a gen 2 is the real test. If it plays
-static or the headset restarts the link, set `APTX_ADAPTIVE_ST0=0` and re-run the installer (the
-two transport timing modes are headset-dependent, see upstream's README).
+Built and verified on Ubuntu 26.04 with PipeWire 1.6.2-1ubuntu1.3, BlueZ 5.85-4ubuntu0.5,
+WirePlumber 0.5.13, on air with a QC Ultra Headphones 2nd Gen: clean audio host-timed at HQ level
+5 (427 kbps), silence source-timed (see above). The ABR patch is new and its tuning (three packets,
+5 s hold) comes from one link; the knobs exist so other links can report what works.

@@ -536,11 +536,21 @@ impl Snapshot {
         }
     }
 
-    /// Find a headset by address or by a case-insensitive name fragment.
+    /// Find a headset by address, by its exact name, or by a case-insensitive name
+    /// fragment; an exact name wins over fragments of longer names ("AirPods Pro"
+    /// beside "Someone's AirPods Pro").
     pub fn find(&self, query: &str) -> Result<&Headset> {
         let q = query.to_lowercase();
         if let Some(h) = self.headsets.iter().find(|h| h.address.to_lowercase() == q) {
             return Ok(h);
+        }
+        let exact: Vec<&Headset> = self
+            .headsets
+            .iter()
+            .filter(|h| h.alias.to_lowercase() == q || h.name.to_lowercase() == q)
+            .collect();
+        if let [one] = exact.as_slice() {
+            return Ok(one);
         }
         let matches: Vec<&Headset> = self
             .headsets
@@ -802,6 +812,27 @@ pub(crate) mod testutil {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn exact_name_wins_over_fragment() {
+        let mut a = super::testutil::headset_device(false);
+        a.address = "AA:BB:CC:DD:EE:01".into();
+        a.alias = "AirPods Pro".into();
+        a.name = "AirPods Pro".into();
+        let mut b = super::testutil::headset_device(false);
+        b.address = "AA:BB:CC:DD:EE:02".into();
+        b.alias = "Someone's AirPods Pro".into();
+        b.name = "Someone's AirPods Pro".into();
+        let mut snap = super::testutil::snapshot_with(a);
+        let extra = super::testutil::snapshot_with(b).headsets.remove(0);
+        snap.headsets.push(extra);
+        assert_eq!(
+            snap.find("airpods pro").unwrap().address,
+            "AA:BB:CC:DD:EE:01"
+        );
+        assert!(snap.find("airpods").is_err());
+        assert_eq!(snap.find("someone").unwrap().address, "AA:BB:CC:DD:EE:02");
+    }
+
     use super::testutil::*;
     use super::*;
 

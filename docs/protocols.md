@@ -3,8 +3,8 @@
 # Bose BMAP
 
 - **Protocol key:** `bose-bmap`
-- **Transport:** Bluetooth Classic RFCOMM (UUID `00000000-deca-fade-deca-deafdecacaff`, channels 2, 8, 9)
-- **Detection:** Vendor ID `0x009e` + BMAP service UUID
+- **Transport:** Bluetooth Classic RFCOMM (SPP UUID `00001101-0000-1000-8000-00805f9b34fb`, channels 2, 8, 9)
+- **Detection:** Vendor ID `0x009e` + SPP/BMAP service UUID
 
 ## Verified models
 

@@ -159,7 +159,7 @@ mod tests {
             matches!(sm.channel, ChannelSpec::Rfcomm { ref uuid, .. } if uuid == "00001107-d102-11e1-9b23-00025b00a5a5")
         );
 
-        // Renamed Bose headset without vendor_id still resolves to Bose BMAP.
+        // Renamed Bose headset without vendor_id still resolves to Bose BMAP and connects over SPP.
         let renamed_bose = DeviceDescriptor {
             name: "Mossy Music".into(),
             service_uuids: vec![
@@ -168,7 +168,19 @@ mod tests {
             ],
             ..Default::default()
         };
-        assert_eq!(detect(&renamed_bose).protocol, ProtocolId::BoseBmap);
+        let bose_match = detect(&renamed_bose);
+        assert_eq!(bose_match.protocol, ProtocolId::BoseBmap);
+        assert!(
+            matches!(bose_match.channel, ChannelSpec::Rfcomm { ref uuid, .. } if uuid == "00001101-0000-1000-8000-00805f9b34fb")
+        );
+
+        // Bose headset advertising only Standard SPP (no iAP2, no vendor_id) still resolves via name.
+        let spp_only_bose = DeviceDescriptor {
+            name: "Bose QC Ultra".into(),
+            service_uuids: vec!["00001101-0000-1000-8000-00805f9b34fb".into()],
+            ..Default::default()
+        };
+        assert_eq!(detect(&spp_only_bose).protocol, ProtocolId::BoseBmap);
 
         // Alexa-enabled Bose headset (QC35 II / NC 700) without vendor_id still matches Bose.
         let alexa_bose = DeviceDescriptor {

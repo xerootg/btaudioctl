@@ -1,0 +1,25 @@
+[package]
+name = "audiodev-uniffi"
+version = "0.1.0"
+edition = "2021"
+description = "UniFFI bindings (Kotlin/Android) for the audiodev sans-IO protocol library"
+license = "GPL-3.0-or-later"
+rust-version = "1.80"
+
+[lib]
+name = "audiodev_uniffi"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen-cli"]
+
+[features]
+default = []
+bindgen-cli = ["uniffi/cli"]
+
+[dependencies]
+audiodev = { path = "../audiodev" }
+thiserror = "2"
+uniffi = "0.29"

@@ -1,6 +1,6 @@
-//! Vendor control adapters: the proprietary side channels the phone apps use
-//! (ANC modes, EQ, sidetone, ...). One trait, one implementation per
-//! protocol family, detected from the BlueZ device record.
+//! Vendor control adapters: the proprietary side channels companion apps use
+//! (ANC modes, EQ, codec masks, sidetone, ...). Backed by the shared sans-IO
+//! `audiodev` protocol crate and Linux RFCOMM/L2CAP sockets.
 
 pub mod aap;
 pub mod bose;
@@ -8,14 +8,28 @@ pub mod l2cap;
 pub mod rfcomm;
 
 use crate::bluez;
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
+use audiodev::protocol::ProtocolSession;
+use audiodev::schema::{
+    ChannelSpec, DeviceCommand, DeviceDescriptor, DeviceState, EqBand, OutgoingPacket, ProtocolId,
+    SettingKind as CoreKind, SettingValue as CoreValue, TransportKind,
+};
 use serde::Serialize;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum VendorKind {
     Bose,
     /// Apple Accessory Protocol: AirPods, Beats and other Apple-made headsets.
     Aap,
+    /// Qualcomm GAIA v3: Sennheiser Momentum 4 / Accentum / MTW & GAIA headsets.
+    Gaia,
+    /// Qudelix QX Bluetooth/USB DACs (Qudelix 5K & family).
+    Qudelix,
+    /// FiiO Control Bluetooth/USB DACs (BTR5/7/15/17, UTWS, KA).
+    Fiio,
+    /// Microsoft Surface Headphones.
+    Surface,
 }
 
 impl VendorKind {
@@ -23,21 +37,63 @@ impl VendorKind {
         match self {
             VendorKind::Bose => "Bose",
             VendorKind::Aap => "Apple",
+            VendorKind::Gaia => "Sennheiser / GAIA",
+            VendorKind::Qudelix => "Qudelix",
+            VendorKind::Fiio => "FiiO",
+            VendorKind::Surface => "Surface",
         }
+    }
+
+    pub fn protocol_id(self) -> ProtocolId {
+        match self {
+            VendorKind::Bose => ProtocolId::BoseBmap,
+            VendorKind::Aap => ProtocolId::AppleAap,
+            VendorKind::Gaia => ProtocolId::QualcommGaia,
+            VendorKind::Qudelix => ProtocolId::QudelixQx,
+            VendorKind::Fiio => ProtocolId::FiioControl,
+            VendorKind::Surface => ProtocolId::MicrosoftSurface,
+        }
+    }
+
+    fn from_protocol(p: ProtocolId) -> Option<Self> {
+        match p {
+            ProtocolId::BoseBmap => Some(VendorKind::Bose),
+            ProtocolId::AppleAap => Some(VendorKind::Aap),
+            ProtocolId::QualcommGaia => Some(VendorKind::Gaia),
+            ProtocolId::QudelixQx => Some(VendorKind::Qudelix),
+            ProtocolId::FiioControl => Some(VendorKind::Fiio),
+            ProtocolId::MicrosoftSurface => Some(VendorKind::Surface),
+            ProtocolId::GenericAudio => None,
+        }
+    }
+}
+
+/// Convert a BlueZ device record into a transport-agnostic `audiodev` descriptor.
+pub fn descriptor_from_bluez(dev: &bluez::Device) -> DeviceDescriptor {
+    let vp = dev.vendor_product();
+    DeviceDescriptor {
+        name: dev.name.clone(),
+        address: Some(dev.address.clone()),
+        transports: vec![TransportKind::BluetoothClassic],
+        vendor_id: vp.map(|(v, _)| v),
+        product_id: vp.map(|(_, p)| p),
+        service_uuids: dev.uuids.clone(),
+        standard_battery: dev.battery,
+        active_codec: None,
+        sample_rate_hz: None,
+        bit_depth: None,
     }
 }
 
 /// Which adapter, if any, can talk to this device.
 pub fn detect(dev: &bluez::Device) -> Option<VendorKind> {
-    let (vendor, _) = dev.vendor_product()?;
-    let has = |uuid: &str| dev.uuids.iter().any(|u| u.eq_ignore_ascii_case(uuid));
-    if vendor == bose::VENDOR_ID && has(bose::BMAP_UUID) {
-        return Some(VendorKind::Bose);
+    let desc = descriptor_from_bluez(dev);
+    let m = audiodev::detect_vendor(&desc)?;
+    // Preserve strict vendor-id + UUID match for Apple AAP and Bose BMAP when BlueZ exposes modalias.
+    match m.protocol {
+        ProtocolId::AppleAap | ProtocolId::BoseBmap if desc.vendor_id.is_none() => None,
+        other => VendorKind::from_protocol(other),
     }
-    if vendor == aap::VENDOR_ID && aap::UUIDS.iter().any(|u| has(u)) {
-        return Some(VendorKind::Aap);
-    }
-    None
 }
 
 /// Open a control session. Blocking: run it in `spawn_blocking`.
@@ -59,6 +115,108 @@ pub fn open(
             Ok(Box::new(bose::connect(address)?))
         }
         VendorKind::Aap => Ok(Box::new(aap::connect(address)?)),
+        VendorKind::Gaia | VendorKind::Qudelix | VendorKind::Fiio | VendorKind::Surface => {
+            let desc = DeviceDescriptor {
+                name: kind.label().to_string(),
+                address: Some(address.to_string()),
+                transports: vec![TransportKind::BluetoothClassic],
+                product_id,
+                ..Default::default()
+            };
+            Ok(Box::new(SansIoRfcommControl::connect(
+                kind, address, &desc,
+            )?))
+        }
+    }
+}
+
+/// Generic Linux RFCOMM driver for any sans-IO [`ProtocolSession`] in `audiodev`.
+pub struct SansIoRfcommControl {
+    kind: VendorKind,
+    sock: rfcomm::RfcommSocket,
+    session: Box<dyn ProtocolSession>,
+}
+
+impl SansIoRfcommControl {
+    pub fn connect(kind: VendorKind, address: &str, desc: &DeviceDescriptor) -> Result<Self> {
+        let channels: Vec<u8> = match audiodev::detect(desc).channel {
+            ChannelSpec::Rfcomm { channels, .. } if !channels.is_empty() => channels,
+            _ => vec![1, 2, 5, 6],
+        };
+        let timeout = Duration::from_secs(2);
+        let mut errors = Vec::new();
+        for ch in channels {
+            match rfcomm::RfcommSocket::connect(address, ch, timeout) {
+                Ok(sock) => {
+                    let session = audiodev::open_session(kind.protocol_id(), desc);
+                    let mut ctrl = Self {
+                        kind,
+                        sock,
+                        session,
+                    };
+                    let init = ctrl.session.initial_packets();
+                    let _ = ctrl.send_packets(&init);
+                    return Ok(ctrl);
+                }
+                Err(e) => errors.push(format!("channel {ch}: {e:#}")),
+            }
+        }
+        Err(anyhow!(
+            "no {} RFCOMM channel on {address}: {}",
+            kind.label(),
+            errors.join("; ")
+        ))
+    }
+
+    fn send_packets(&mut self, pkts: &[OutgoingPacket]) -> Result<()> {
+        let mut buf = [0u8; 4096];
+        for p in pkts {
+            self.sock.send(&p.bytes)?;
+            let settle = p.settle_ms.max(80) as u64;
+            std::thread::sleep(Duration::from_millis(settle));
+            let reads = if p.expect_burst { 8 } else { 2 };
+            for _ in 0..reads {
+                match self.sock.recv(&mut buf, true) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let out = self.session.feed_bytes(&buf[..n]);
+                        if !out.outgoing.is_empty() {
+                            for reply in &out.outgoing {
+                                let _ = self.sock.send(&reply.bytes);
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl VendorControl for SansIoRfcommControl {
+    fn kind(&self) -> VendorKind {
+        self.kind
+    }
+
+    fn status(&mut self) -> Result<VendorStatus> {
+        let refresh = self.session.refresh_packets();
+        if !refresh.is_empty() {
+            let _ = self.send_packets(&refresh);
+        }
+        Ok(VendorStatus::from_device_state(&self.session.state()))
+    }
+
+    fn apply(&mut self, cmd: &VendorCommand) -> Result<()> {
+        let core_cmd = cmd.to_device_command();
+        let pkts = self.session.build_command(&core_cmd)?;
+        self.send_packets(&pkts)
+    }
+
+    fn dump(&mut self) -> Result<Vec<String>> {
+        let init = self.session.initial_packets();
+        let _ = self.send_packets(&init);
+        Ok(self.session.dump_lines())
     }
 }
 
@@ -125,14 +283,52 @@ pub struct Setting {
 }
 
 impl Setting {
+    pub fn from_core(s: &audiodev::schema::Setting) -> Self {
+        let kind = match &s.kind {
+            CoreKind::Toggle => SettingKind::Toggle,
+            CoreKind::Choice { options } => SettingKind::Choice {
+                options: options
+                    .iter()
+                    .map(|o| Choice::new(&o.value, &o.label))
+                    .collect(),
+            },
+            CoreKind::Range { min, max, .. } => SettingKind::Range {
+                min: *min,
+                max: *max,
+            },
+            CoreKind::Flags { options, .. } => SettingKind::Flags {
+                options: options
+                    .iter()
+                    .map(|o| Choice::new(&o.value, &o.label))
+                    .collect(),
+            },
+            CoreKind::Text { .. } => SettingKind::Text,
+            CoreKind::Info => SettingKind::Info,
+        };
+        let value = match &s.value {
+            CoreValue::Bool(b) => SettingValue::Bool(*b),
+            CoreValue::Int(i) => SettingValue::Int(*i),
+            CoreValue::Text(t) => SettingValue::Text(t.clone()),
+            CoreValue::List(l) => SettingValue::List(l.clone()),
+        };
+        Setting {
+            key: s.key.clone(),
+            label: s.label.clone(),
+            group: s.group.clone(),
+            kind,
+            value,
+            writable: s.writable,
+            note: s.blocked_reason.clone(),
+        }
+    }
+
     pub fn as_bool(&self) -> Option<bool> {
         match self.value {
             SettingValue::Bool(b) => Some(b),
             _ => None,
         }
     }
-    /// The value as the menus show it: option labels for choices, on/off
-    /// for toggles, the raw text otherwise.
+
     pub fn display(&self) -> String {
         match (&self.kind, &self.value) {
             (_, SettingValue::Bool(b)) => onoff(*b).to_string(),
@@ -158,7 +354,7 @@ impl Setting {
             (_, SettingValue::List(vs)) => vs.join(", "),
         }
     }
-    /// What the CLI accepts for this setting, for error messages and help.
+
     pub fn accepts(&self) -> String {
         match &self.kind {
             SettingKind::Toggle => "on or off".into(),
@@ -197,18 +393,12 @@ pub struct Mode {
     pub idx: u8,
     pub name: String,
     pub preset: bool,
-    /// Vendor icon id for the mode (Bose: 0x01 quiet, 0x02 aware, 0x22
-    /// immersion, 0x24 cinema, 0x15 walking, ...).
     #[serde(default)]
     pub icon: u8,
-    /// The settings the mode applies, when the config frame carries them.
     #[serde(default)]
     pub settings: Option<ModeSettings>,
 }
 
-/// Audio settings stored in a mode slot. Same field order as the live
-/// audio-settings frame; for Bose presets the device reports zeros here and
-/// applies its built-in values, so only custom slots are meaningful.
 #[derive(Debug, Clone, Copy, Serialize, Default, PartialEq)]
 pub struct ModeSettings {
     pub cnc: u8,
@@ -224,34 +414,82 @@ pub struct VendorStatus {
     pub firmware: String,
     pub battery: Option<u8>,
     pub mode_idx: Option<u8>,
-    /// The device reports no active mode slot (settings changed outside a
-    /// mode, e.g. the ANC slider); Bose shows this as "custom".
     #[serde(default)]
     pub mode_custom: bool,
     pub modes: Vec<Mode>,
-    /// Raw noise-cancelling level on the device's scale: 0 = max ANC,
-    /// `cnc_max` = most ambient.
     pub cnc: Option<u8>,
     pub cnc_max: u8,
     pub auto_cnc: Option<bool>,
-    /// 0 off, 1 room, 2 head-tracked.
     pub spatial: Option<u8>,
     pub wind_block: Option<bool>,
     pub anc_on: Option<bool>,
-    /// 0 off, 1 high, 2 medium, 3 low (Bose's own numbering).
     pub sidetone: Option<u8>,
     pub multipoint: Option<bool>,
     pub auto_pause: Option<bool>,
     pub eq: Vec<(String, i8)>,
-    /// Per-part charge when the device reports it (earbuds and their case).
+    /// Multi-band equalizer descriptor from `audiodev` (3-band, 5-band, 10-band...).
+    #[serde(default)]
+    pub eq_bands: Vec<EqBand>,
     #[serde(default)]
     pub parts: Vec<BatteryPart>,
-    /// Everything else the device exposes, by name. See [`Setting`].
     #[serde(default)]
     pub settings: Vec<Setting>,
 }
 
 impl VendorStatus {
+    pub fn from_device_state(st: &DeviceState) -> Self {
+        let eq_bands = st.eq.as_ref().map(|e| e.bands.clone()).unwrap_or_default();
+        let eq = eq_bands
+            .iter()
+            .map(|b| (b.label.clone(), b.value_db.round() as i8))
+            .collect();
+        VendorStatus {
+            product: st.product.clone(),
+            firmware: st.firmware.clone().unwrap_or_default(),
+            battery: st.battery,
+            mode_idx: st.active_mode_id,
+            mode_custom: st.mode_custom,
+            modes: st
+                .modes
+                .iter()
+                .map(|m| Mode {
+                    idx: m.id,
+                    name: m.name.clone(),
+                    preset: m.preset,
+                    icon: m.vendor_icon,
+                    settings: m.overrides.map(|o| ModeSettings {
+                        cnc: o.cnc,
+                        auto_cnc: o.auto_cnc,
+                        spatial: o.spatial,
+                        wind_block: o.wind_block,
+                        anc_on: o.anc_on,
+                    }),
+                })
+                .collect(),
+            cnc: st.cnc,
+            cnc_max: st.cnc_max,
+            auto_cnc: st.auto_cnc,
+            spatial: st.spatial,
+            wind_block: st.wind_block,
+            anc_on: st.anc_on,
+            sidetone: st.sidetone,
+            multipoint: st.multipoint,
+            auto_pause: st.auto_pause,
+            eq,
+            eq_bands,
+            parts: st
+                .battery_parts
+                .iter()
+                .map(|p| BatteryPart {
+                    name: p.name.clone(),
+                    level: p.level,
+                    charging: p.charging,
+                })
+                .collect(),
+            settings: st.settings.iter().map(Setting::from_core).collect(),
+        }
+    }
+
     pub fn mode_name(&self) -> Option<&str> {
         let idx = self.mode_idx?;
         self.modes
@@ -259,10 +497,11 @@ impl VendorStatus {
             .find(|m| m.idx == idx)
             .map(|m| m.name.as_str())
     }
-    /// Noise cancelling as a strength: 0 = off/ambient, max = strongest.
+
     pub fn anc_strength(&self) -> Option<u8> {
         self.cnc.map(|c| self.cnc_max.saturating_sub(c))
     }
+
     pub fn render(&self) -> String {
         use std::fmt::Write as _;
         let mut o = String::new();
@@ -377,11 +616,7 @@ impl VendorStatus {
 }
 
 pub fn capitalize(s: &str) -> String {
-    let mut c = s.chars();
-    match c.next() {
-        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
-        None => String::new(),
-    }
+    audiodev::schema::capitalize(s)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -401,8 +636,12 @@ pub enum VendorCommand {
         mid: i8,
         treble: i8,
     },
-    /// A generic setting by key; the value is spelled as the CLI takes it
-    /// (`on`, an option value, a number, comma-separated flags, text).
+    /// Set a single band of any multi-band equalizer.
+    SetEqBand {
+        band_id: String,
+        value_db: f32,
+    },
+    /// A generic setting by key.
     Set {
         key: String,
         value: String,
@@ -410,6 +649,36 @@ pub enum VendorCommand {
 }
 
 impl VendorCommand {
+    pub fn to_device_command(&self) -> DeviceCommand {
+        match self {
+            VendorCommand::SetMode(id) => DeviceCommand::SetMode { id: *id },
+            VendorCommand::SetCnc(raw_level) => DeviceCommand::SetCnc {
+                raw_level: *raw_level,
+            },
+            VendorCommand::SetSpatial(level) => DeviceCommand::SetSpatial { level: *level },
+            VendorCommand::SetWind(enabled) => DeviceCommand::SetWindBlock { enabled: *enabled },
+            VendorCommand::SetAnc(enabled) => DeviceCommand::SetAnc { enabled: *enabled },
+            VendorCommand::SetSidetone(level) => DeviceCommand::SetSidetone { level: *level },
+            VendorCommand::SetMultipoint(enabled) => {
+                DeviceCommand::SetMultipoint { enabled: *enabled }
+            }
+            VendorCommand::SetAutoPause(enabled) => {
+                DeviceCommand::SetAutoPause { enabled: *enabled }
+            }
+            VendorCommand::SetEq { bass, mid, treble } => DeviceCommand::SetEqAll {
+                values_db: vec![f32::from(*bass), f32::from(*mid), f32::from(*treble)],
+            },
+            VendorCommand::SetEqBand { band_id, value_db } => DeviceCommand::SetEqBand {
+                band_id: band_id.clone(),
+                value_db: *value_db,
+            },
+            VendorCommand::Set { key, value } => DeviceCommand::SetSetting {
+                key: key.clone(),
+                value: value.clone(),
+            },
+        }
+    }
+
     pub fn describe(&self) -> String {
         match self {
             VendorCommand::Set { key, value } => format!("{key} {value}"),
@@ -422,63 +691,34 @@ impl VendorCommand {
             VendorCommand::SetMultipoint(b) => format!("multipoint {}", onoff(*b)),
             VendorCommand::SetAutoPause(b) => format!("auto-pause {}", onoff(*b)),
             VendorCommand::SetEq { bass, mid, treble } => format!("EQ {bass:+}/{mid:+}/{treble:+}"),
+            VendorCommand::SetEqBand { band_id, value_db } => {
+                format!("EQ {band_id} {value_db:+.1} dB")
+            }
         }
     }
 }
 
 pub fn onoff(b: bool) -> &'static str {
-    if b {
-        "on"
-    } else {
-        "off"
-    }
+    audiodev::schema::onoff(b)
 }
 pub fn spatial_name(v: u8) -> &'static str {
-    match v {
-        0 => "off",
-        1 => "room",
-        2 => "head",
-        _ => "unknown",
-    }
+    audiodev::protocol::bose_bmap::spatial_name(v)
 }
 pub fn spatial_value(s: &str) -> Option<u8> {
-    match s {
-        "off" => Some(0),
-        "room" => Some(1),
-        "head" => Some(2),
-        _ => None,
-    }
+    audiodev::protocol::bose_bmap::spatial_value(s)
 }
 pub fn sidetone_name(v: u8) -> &'static str {
-    match v {
-        0 => "off",
-        1 => "high",
-        2 => "medium",
-        3 => "low",
-        _ => "unknown",
-    }
+    audiodev::protocol::bose_bmap::sidetone_name(v)
 }
 pub fn sidetone_value(s: &str) -> Option<u8> {
-    match s {
-        "off" => Some(0),
-        "high" => Some(1),
-        "medium" | "med" => Some(2),
-        "low" => Some(3),
-        _ => None,
-    }
+    audiodev::protocol::bose_bmap::sidetone_value(s)
 }
 
 /// A live control session with one device. Methods block on Bluetooth I/O.
-/// `Sync` as well as `Send`: the tray keeps sessions behind an async mutex that the
-/// HUD's tasks hold across awaits.
 pub trait VendorControl: Send + Sync {
     #[allow(dead_code)]
     fn kind(&self) -> VendorKind;
     fn status(&mut self) -> Result<VendorStatus>;
     fn apply(&mut self, cmd: &VendorCommand) -> Result<()>;
-    /// Every frame the device sends while answering the status queries,
-    /// decoded as far as the protocol is understood, one line each. Frames
-    /// the adapter cannot name are included with their raw bytes so the
-    /// output doubles as a capture for reverse engineering.
     fn dump(&mut self) -> Result<Vec<String>>;
 }

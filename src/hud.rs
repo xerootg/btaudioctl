@@ -866,7 +866,7 @@ impl Hud {
             .spacing(8)
             .into();
         };
-        if vs.settings.is_empty() {
+        if vs.settings.is_empty() && vs.eq_bands.is_empty() {
             return column![
                 text(h.label()).size(26).font(light()),
                 text("everything this headset offers is on the devices page")
@@ -895,6 +895,9 @@ impl Hud {
             ]
             .align_y(iced::Alignment::End),
         );
+        if !vs.eq_bands.is_empty() {
+            col = col.push(self.eq_plane(&addr, &vs.eq_bands));
+        }
         let mut groups: Vec<&str> = Vec::new();
         for s in &vs.settings {
             if !groups.contains(&s.group.as_str()) {
@@ -1035,6 +1038,92 @@ impl Hud {
                 .color(DIM),
         );
         col.into()
+    }
+
+    /// Minimal Metro multi-band EQ: vertical sliders arrayed on a horizontal plane.
+    fn eq_plane<'a>(
+        &self,
+        addr: &str,
+        bands: &'a [audiodev::schema::EqBand],
+    ) -> Element<'a, Message> {
+        let mut strip = row![].spacing(6).align_y(iced::Alignment::End);
+        for band in bands {
+            let step = band.step_db.max(0.5);
+            let up_val = (band.value_db + step).min(band.max_db);
+            let down_val = (band.value_db - step).max(band.min_db);
+            let can_up = !self.busy && band.value_db < band.max_db;
+            let can_down = !self.busy && band.value_db > band.min_db;
+            let span = (band.max_db - band.min_db).max(1.0);
+            let frac = ((band.value_db - band.min_db) / span).clamp(0.0, 1.0);
+            let total_h = 72.0f32;
+            let fill_h = (total_h * frac).max(3.0);
+            let empty_h = (total_h - fill_h).max(0.0);
+
+            let bar = column![
+                container(
+                    space()
+                        .width(Length::Fixed(10.0))
+                        .height(Length::Fixed(empty_h))
+                )
+                .style(|_: &Theme| container::Style {
+                    background: Some(Background::Color(SURFACE)),
+                    ..Default::default()
+                }),
+                container(
+                    space()
+                        .width(Length::Fixed(10.0))
+                        .height(Length::Fixed(fill_h))
+                )
+                .style(|_: &Theme| container::Style {
+                    background: Some(Background::Color(ACCENT)),
+                    ..Default::default()
+                }),
+            ]
+            .width(Length::Fixed(10.0));
+
+            let id_up = band.id.clone();
+            let id_down = band.id.clone();
+            let addr_up = addr.to_string();
+            let addr_down = addr.to_string();
+
+            let col_band = column![
+                button(text("+").size(12))
+                    .padding([2, 8])
+                    .style(tile_style(false))
+                    .on_press_maybe(can_up.then(move || Message::Act(Msg::Vendor {
+                        address: addr_up.clone(),
+                        cmd: VendorCommand::SetEqBand {
+                            band_id: id_up.clone(),
+                            value_db: up_val,
+                        },
+                    }))),
+                bar,
+                button(text("-").size(12))
+                    .padding([2, 8])
+                    .style(tile_style(false))
+                    .on_press_maybe(can_down.then(move || Message::Act(Msg::Vendor {
+                        address: addr_down.clone(),
+                        cmd: VendorCommand::SetEqBand {
+                            band_id: id_down.clone(),
+                            value_db: down_val,
+                        },
+                    }))),
+                text(format!("{:+.0}", band.value_db)).size(11).color(WHITE),
+                text(&band.label).size(11).color(GREY),
+            ]
+            .spacing(3)
+            .align_x(Horizontal::Center);
+
+            strip = strip.push(col_band);
+        }
+        column![
+            text("EQUALIZER").size(11).color(GREY),
+            scrollable(strip).direction(scrollable::Direction::Horizontal(
+                scrollable::Scrollbar::new().width(4).scroller_width(4),
+            )),
+        ]
+        .spacing(6)
+        .into()
     }
 
     /// The vendor's listening modes as a row of small tiles, the active one filled.

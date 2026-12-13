@@ -20,11 +20,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev  # the HUD's keymap crate links it
       - run: cargo fmt --all --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
       # The CLI and context-menu tray must keep building without the GUI toolkit.
-      - run: cargo clippy --all-targets --locked --no-default-features -- -D warnings
-      - run: cargo test --locked --no-default-features
+      - run: cargo clippy -p btaudioctl --all-targets --locked --no-default-features -- -D warnings
+      - run: cargo test -p btaudioctl --locked --no-default-features
 
   deb:
     name: cargo deb (smoke)

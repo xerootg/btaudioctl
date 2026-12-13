@@ -13,11 +13,21 @@ use crate::schema::{
     ModeOverrides, OutgoingPacket, ProtocolId, ProtocolMatch, Setting, SettingKind, SettingValue,
 };
 use anyhow::{bail, Context, Result};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
 
 pub const VENDOR_ID: u16 = 0x009e;
+/// Standard Bluetooth Serial Port Profile (SPP) UUID — the actual BMAP RFCOMM endpoint used by
+/// Bose headphones on Android and Linux.
+pub const SPP_UUID: &str = "00001101-0000-1000-8000-00805f9b34fb";
+/// Apple MFi iAP2 UUID advertised alongside SPP by Bose headsets (used for detection when vendor
+/// ID is unavailable on Android, NOT as the BMAP RFCOMM connect target).
 pub const BMAP_UUID: &str = "00000000-deca-fade-deca-deafdecacaff";
-/// RFCOMM channels to probe on Linux (QC Ultra 2 answers on 2; older models on 8/9).
+/// RFCOMM channels to probe on Linux / fallback on Android (QC Ultra 2 answers on 2; older on 8/9).
 pub const CHANNELS: [u8; 3] = [2, 8, 9];
+
+const PROBE_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_PENDING_TX: usize = 32;
 
 pub const OP_SET: u8 = 0;
 pub const OP_GET: u8 = 1;
@@ -87,25 +97,41 @@ const NON_BOSE_UUIDS: [&str; 3] = [
     "4de17a00-52cb-11e6-bdf4-0800200c9a66",
 ];
 
+fn looks_like_bose_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains("bose")
+        || lower.contains("quietcomfort")
+        || lower.contains("qc ultra")
+        || lower.contains("qc35")
+        || lower.contains("qc45")
+        || lower.contains("nc 700")
+        || lower.contains("noise cancelling headphones 700")
+        || lower.contains("soundlink")
+}
+
 pub fn detect(desc: &DeviceDescriptor) -> Option<ProtocolMatch> {
-    let has_uuid = desc
+    let has_spp = desc
+        .service_uuids
+        .iter()
+        .any(|u| u.eq_ignore_ascii_case(SPP_UUID));
+    let has_iap2 = desc
         .service_uuids
         .iter()
         .any(|u| u.eq_ignore_ascii_case(BMAP_UUID));
-    if !has_uuid {
-        return None;
-    }
-    if let Some(vid) = desc.vendor_id {
-        if vid != VENDOR_ID {
-            return None;
-        }
-    } else if desc
+    let has_non_bose = desc
         .service_uuids
         .iter()
-        .any(|u| NON_BOSE_UUIDS.iter().any(|bad| u.eq_ignore_ascii_case(bad)))
-    {
-        // 00000000-deca-fade-deca-deafdecacaff is also Apple's MFi iAP2 UUID, so do not claim
-        // devices that advertise another vendor's control UUID when vendor_id is unavailable.
+        .any(|u| NON_BOSE_UUIDS.iter().any(|bad| u.eq_ignore_ascii_case(bad)));
+    let matched = if let Some(vid) = desc.vendor_id {
+        vid == VENDOR_ID && (has_spp || has_iap2)
+    } else if has_non_bose {
+        // Never claim devices advertising another vendor's control or automotive UUID when
+        // vendor_id is unavailable (e.g. a Bose-branded car head unit with Android Auto).
+        false
+    } else {
+        has_iap2 || (has_spp && looks_like_bose_name(&desc.name))
+    };
+    if !matched {
         return None;
     }
     let verified = desc.product_id.map(is_verified).unwrap_or(true);
@@ -125,7 +151,7 @@ pub fn detect(desc: &DeviceDescriptor) -> Option<ProtocolMatch> {
     Some(ProtocolMatch {
         protocol: ProtocolId::BoseBmap,
         channel: ChannelSpec::Rfcomm {
-            uuid: BMAP_UUID.to_string(),
+            uuid: SPP_UUID.to_string(),
             channels: CHANNELS.to_vec(),
         },
         verified,
@@ -138,9 +164,9 @@ pub fn protocol_doc() -> ProtocolDoc {
     ProtocolDoc {
         protocol: ProtocolId::BoseBmap,
         transport_summary: format!(
-            "Bluetooth Classic RFCOMM (UUID `{BMAP_UUID}`, channels 2, 8, 9)"
+            "Bluetooth Classic RFCOMM (SPP UUID `{SPP_UUID}`, channels 2, 8, 9)"
         ),
-        detection_summary: format!("Vendor ID `0x{VENDOR_ID:04x}` + BMAP service UUID"),
+        detection_summary: format!("Vendor ID `0x{VENDOR_ID:04x}` + SPP/BMAP service UUID"),
         verified_models: vec![
             "QuietComfort Ultra Headphones (2nd Gen) (`0x4082`)".into(),
             "QuietComfort Headphones (2nd Gen) (`0x4083`)".into(),
@@ -658,6 +684,9 @@ pub struct BoseBmapSession {
     eq: Vec<EqBandRaw>,
     rx_buf: Vec<u8>,
     dump: Vec<String>,
+    pending_tx: VecDeque<((u8, u8), OutgoingPacket)>,
+    in_flight_addr: Option<(u8, u8)>,
+    in_flight_since: Option<Instant>,
     ready: bool,
 }
 
@@ -689,7 +718,46 @@ impl BoseBmapSession {
             eq: Vec::new(),
             rx_buf: Vec::new(),
             dump: Vec::new(),
+            pending_tx: VecDeque::new(),
+            in_flight_addr: None,
+            in_flight_since: None,
             ready: false,
+        }
+    }
+
+    fn enqueue_probes(&mut self, items: Vec<((u8, u8), OutgoingPacket)>) -> Vec<OutgoingPacket> {
+        if self
+            .in_flight_since
+            .is_some_and(|t| t.elapsed() >= PROBE_IN_FLIGHT_TIMEOUT)
+        {
+            self.in_flight_addr = None;
+            self.in_flight_since = None;
+        }
+        for item in items {
+            if self.pending_tx.len() >= MAX_PENDING_TX {
+                break;
+            }
+            self.pending_tx.push_back(item);
+        }
+        if self.in_flight_addr.is_none() {
+            if let Some((addr, pkt)) = self.pending_tx.pop_front() {
+                self.in_flight_addr = Some(addr);
+                self.in_flight_since = Some(Instant::now());
+                return vec![pkt];
+            }
+        }
+        Vec::new()
+    }
+
+    fn advance_after_reply(&mut self) -> Vec<OutgoingPacket> {
+        self.in_flight_addr = None;
+        self.in_flight_since = None;
+        if let Some((addr, pkt)) = self.pending_tx.pop_front() {
+            self.in_flight_addr = Some(addr);
+            self.in_flight_since = Some(Instant::now());
+            vec![pkt]
+        } else {
+            Vec::new()
         }
     }
 
@@ -1053,42 +1121,48 @@ impl ProtocolSession for BoseBmapSession {
     }
 
     fn initial_packets(&mut self) -> Vec<OutgoingPacket> {
-        let mut pkts: Vec<OutgoingPacket> = [
+        self.pending_tx.clear();
+        self.in_flight_addr = None;
+        self.in_flight_since = None;
+        // Send probes 1-in-flight so the reader loop starts immediately and multi-frame
+        // GET_ALL_MODES runs after single-frame GET queries finish.
+        let mut probes: Vec<((u8, u8), OutgoingPacket)> = [
             addr::BATTERY,
             addr::FIRMWARE,
             addr::PRODUCT_NAME,
             addr::CURRENT_MODE,
             addr::CNC,
             addr::AUDIO_SETTINGS,
+            addr::EQ,
             addr::SIDETONE,
             addr::MULTIPOINT,
             addr::AUTO_PAUSE,
-            addr::EQ,
         ]
         .into_iter()
-        .map(|a| OutgoingPacket::rfcomm(packet(a, OP_GET, &[]), false))
+        .map(|a| (a, OutgoingPacket::simple(packet(a, OP_GET, &[]))))
         .collect();
-        pkts.push(OutgoingPacket::rfcomm(
-            packet(addr::GET_ALL_MODES, OP_START, &[]),
-            true,
+        probes.push((
+            addr::GET_ALL_MODES,
+            OutgoingPacket::rfcomm(packet(addr::GET_ALL_MODES, OP_START, &[]), true),
         ));
-        pkts
+        self.enqueue_probes(probes)
     }
 
     fn refresh_packets(&mut self) -> Vec<OutgoingPacket> {
-        [
+        let probes: Vec<((u8, u8), OutgoingPacket)> = [
             addr::BATTERY,
             addr::CURRENT_MODE,
             addr::CNC,
             addr::AUDIO_SETTINGS,
+            addr::EQ,
             addr::SIDETONE,
             addr::MULTIPOINT,
             addr::AUTO_PAUSE,
-            addr::EQ,
         ]
         .into_iter()
-        .map(|a| OutgoingPacket::rfcomm(packet(a, OP_GET, &[]), false))
-        .collect()
+        .map(|a| (a, OutgoingPacket::simple(packet(a, OP_GET, &[]))))
+        .collect();
+        self.enqueue_probes(probes)
     }
 
     fn feed_bytes(&mut self, bytes: &[u8]) -> FeedOutcome {
@@ -1102,6 +1176,7 @@ impl ProtocolSession for BoseBmapSession {
         let mut changed = false;
         let mut decoded = Vec::new();
         let mut last_error = None;
+        let mut matched_in_flight = false;
         for f in &frames {
             let line = render_frame(f);
             if self.dump.len() >= 256 {
@@ -1109,6 +1184,12 @@ impl ProtocolSession for BoseBmapSession {
             }
             self.dump.push(line.clone());
             decoded.push(line);
+            if Some(f.addr()) == self.in_flight_addr
+                && f.op != OP_PROCESSING
+                && (f.addr() != addr::GET_ALL_MODES || f.op == OP_RESULT || f.op == OP_ERROR)
+            {
+                matched_in_flight = true;
+            }
             if f.op == OP_ERROR {
                 let code = f.payload.first().copied().unwrap_or(0);
                 // Ignore unsupported feature errors silently during probing; record serious ones.
@@ -1124,9 +1205,21 @@ impl ProtocolSession for BoseBmapSession {
                 changed = true;
             }
         }
+        if !matched_in_flight
+            && self
+                .in_flight_since
+                .is_some_and(|t| t.elapsed() >= PROBE_IN_FLIGHT_TIMEOUT)
+        {
+            matched_in_flight = true;
+        }
+        let outgoing = if matched_in_flight {
+            self.advance_after_reply()
+        } else {
+            Vec::new()
+        };
         FeedOutcome {
             state_changed: changed,
-            outgoing: Vec::new(),
+            outgoing,
             decoded_frames: decoded,
             error: last_error,
         }
@@ -1379,12 +1472,28 @@ mod tests {
         let matched = detect(&desc).unwrap();
         assert!(matched.verified);
         assert_eq!(matched.protocol, ProtocolId::BoseBmap);
+        assert!(
+            matches!(matched.channel, ChannelSpec::Rfcomm { ref uuid, .. } if uuid == SPP_UUID),
+            "Bose BMAP must connect over Standard SPP, not Apple iAP2"
+        );
 
         let mut s = BoseBmapSession::new(&desc);
-        assert!(s.initial_packets().len() >= 10);
+        let first = s.initial_packets();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].bytes, packet(addr::BATTERY, OP_GET, &[]));
+
+        // Reply to BATTERY advances to FIRMWARE; OP_ERROR on FIRMWARE advances to PRODUCT_NAME.
+        let r_bat = s.feed_bytes(&packet(addr::BATTERY, OP_STATUS, &[82, 0x03, 0x20, 0]));
+        assert_eq!(r_bat.outgoing.len(), 1);
+        assert_eq!(r_bat.outgoing[0].bytes, packet(addr::FIRMWARE, OP_GET, &[]));
+        let r_err = s.feed_bytes(&packet(addr::FIRMWARE, OP_ERROR, &[4]));
+        assert_eq!(r_err.outgoing.len(), 1);
+        assert_eq!(
+            r_err.outgoing[0].bytes,
+            packet(addr::PRODUCT_NAME, OP_GET, &[])
+        );
 
         let mut wire = Vec::new();
-        wire.extend(packet(addr::BATTERY, OP_STATUS, &[82, 0x03, 0x20, 0]));
         wire.extend(packet(addr::FIRMWARE, OP_STATUS, b"10.12.1"));
         wire.extend(packet(addr::PRODUCT_NAME, OP_STATUS, b"\0QC Ultra 2"));
         wire.extend(packet(addr::CURRENT_MODE, OP_STATUS, &[0]));
@@ -1460,6 +1569,34 @@ mod tests {
         assert_eq!(
             anc_pkts[0].bytes,
             packet(addr::AUDIO_SETTINGS, OP_SETGET, &[0, 1, 2, 1, 1])
+        );
+
+        // Bose-branded car head unit with Android Auto UUID must not match BoseBmap.
+        let bose_car = DeviceDescriptor {
+            name: "Mazda Bose Audio".into(),
+            service_uuids: vec![
+                SPP_UUID.into(),
+                "4de17a00-52cb-11e6-bdf4-0800200c9a66".into(),
+            ],
+            ..Default::default()
+        };
+        assert!(detect(&bose_car).is_none());
+
+        // GET_ALL_MODES OP_PROCESSING does not prematurely advance in-flight; OP_RESULT does.
+        let mut s2 = BoseBmapSession::new(&desc);
+        s2.in_flight_addr = Some(addr::GET_ALL_MODES);
+        s2.in_flight_since = Some(Instant::now());
+        s2.pending_tx.push_back((
+            addr::BATTERY,
+            OutgoingPacket::simple(packet(addr::BATTERY, OP_GET, &[])),
+        ));
+        let proc_out = s2.feed_bytes(&packet(addr::GET_ALL_MODES, OP_PROCESSING, &[]));
+        assert!(proc_out.outgoing.is_empty());
+        let res_out = s2.feed_bytes(&packet(addr::GET_ALL_MODES, OP_RESULT, &[]));
+        assert_eq!(res_out.outgoing.len(), 1);
+        assert_eq!(
+            res_out.outgoing[0].bytes,
+            packet(addr::BATTERY, OP_GET, &[])
         );
     }
 }

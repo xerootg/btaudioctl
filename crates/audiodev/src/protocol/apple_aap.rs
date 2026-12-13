@@ -994,6 +994,9 @@ impl ProtocolSession for AppleAapSession {
             };
         };
         let line = render_frame(&f);
+        if self.dump.len() >= 256 {
+            self.dump.remove(0);
+        }
         self.dump.push(line.clone());
         let changed = match f.op {
             0xffff => {
@@ -1126,15 +1129,19 @@ impl ProtocolSession for AppleAapSession {
                 }
                 if key == "listening-mode" || key == "mode" {
                     let q = value.trim().to_ascii_lowercase();
-                    let m = MODES
-                        .iter()
-                        .find(|(_, n, _)| *n == q || n.split(' ').next() == Some(q.as_str()))
-                        .map(|(v, _, _)| *v)
-                        .with_context(|| {
-                            format!(
-                                "mode must be one of off, noise, transparency, adaptive; got '{value}'"
-                            )
-                        })?;
+                    let m = if q == "anc" {
+                        Some(MODE_ANC)
+                    } else {
+                        MODES
+                            .iter()
+                            .find(|(_, n, _)| *n == q || n.split(' ').next() == Some(q.as_str()))
+                            .map(|(v, _, _)| *v)
+                    }
+                    .with_context(|| {
+                        format!(
+                            "mode must be one of off, anc, noise, transparency, adaptive; got '{value}'"
+                        )
+                    })?;
                     return Ok(self.write_setting(ID_LISTENING_MODE, [m, 0, 0, 0]));
                 }
                 let lookup_key = if key == "dynamic-end-of-charge" {

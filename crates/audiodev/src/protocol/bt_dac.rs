@@ -144,14 +144,17 @@ pub fn qx_packet(cmd: u16, payload: &[u8]) -> Vec<u8> {
 
 pub fn detect_qudelix(desc: &DeviceDescriptor) -> Option<ProtocolMatch> {
     let lower = desc.name.to_ascii_lowercase();
-    let vid_match = matches!(desc.vendor_id, Some(QUDELIX_USB_VID | QUDELIX_USB_VID_ALT));
+    let is_usb = desc
+        .transports
+        .contains(&crate::schema::TransportKind::UsbAudio);
+    // 0x04d8 is Microchip's shared USB VID, so require USB + Qudelix/5K name or dedicated VID 0x2fc6.
+    let vid_match = is_usb
+        && (desc.vendor_id == Some(QUDELIX_USB_VID_ALT)
+            || (desc.vendor_id == Some(QUDELIX_USB_VID) && lower.contains("5k")));
     let name_match = lower.contains("qudelix");
     if !vid_match && !name_match {
         return None;
     }
-    let is_usb = desc
-        .transports
-        .contains(&crate::schema::TransportKind::UsbAudio);
     let channel = if is_usb {
         ChannelSpec::UsbHid {
             usage_page: 0xff00,
@@ -336,6 +339,9 @@ impl ProtocolSession for QudelixQxSession {
             let cmd = u16::from_be_bytes([self.rx_buf[pos + 2], self.rx_buf[pos + 3]]);
             let payload = self.rx_buf[pos + 4..pos + 1 + len].to_vec();
             let line = format!("qx [cmd=0x{cmd:04x}] {}", hex_bytes(&payload));
+            if self.dump.len() >= 256 {
+                self.dump.remove(0);
+            }
             self.dump.push(line.clone());
             decoded.push(line);
             if self.absorb(cmd, &payload) {
@@ -497,6 +503,9 @@ impl ProtocolSession for QudelixQxSession {
     fn build_command(&mut self, cmd: &DeviceCommand) -> Result<Vec<OutgoingPacket>> {
         match cmd {
             DeviceCommand::SetEqBand { band_id, value_db } => {
+                if !value_db.is_finite() {
+                    bail!("EQ value must be finite");
+                }
                 let idx: usize = band_id.parse().context("EQ band must be 0..=9")?;
                 if idx >= 10 {
                     bail!("Qudelix EQ band {idx} out of range 0..=9");
@@ -510,6 +519,9 @@ impl ProtocolSession for QudelixQxSession {
                 )])
             }
             DeviceCommand::SetEqAll { values_db } => {
+                if values_db.iter().any(|v| !v.is_finite()) {
+                    bail!("EQ values must be finite");
+                }
                 let mut pkts = Vec::new();
                 for (idx, &v) in values_db.iter().take(10).enumerate() {
                     let clamped = v.clamp(-12.0, 12.0);
@@ -755,13 +767,18 @@ impl ProtocolSession for FiioControlSession {
                 pos += 1;
                 continue;
             }
+            let has_checksum = (self.rx_buf[pos + 2] & 0x01) != 0;
             let plen = self.rx_buf[pos + 3] as usize;
-            if pos + 8 + plen > self.rx_buf.len() {
+            let total = 8 + plen + usize::from(has_checksum);
+            if pos + total > self.rx_buf.len() {
                 break;
             }
             let cmd = u16::from_be_bytes([self.rx_buf[pos + 6], self.rx_buf[pos + 7]]);
             let payload = self.rx_buf[pos + 8..pos + 8 + plen].to_vec();
             let line = format!("fiio [cmd=0x{cmd:04x}] {}", hex_bytes(&payload));
+            if self.dump.len() >= 256 {
+                self.dump.remove(0);
+            }
             self.dump.push(line.clone());
             decoded.push(line);
             match cmd {
@@ -797,7 +814,7 @@ impl ProtocolSession for FiioControlSession {
                     self.ready = true;
                 }
             }
-            pos += 8 + plen;
+            pos += total;
         }
         if pos > 0 {
             self.rx_buf.drain(..pos);
@@ -951,6 +968,9 @@ impl ProtocolSession for FiioControlSession {
     fn build_command(&mut self, cmd: &DeviceCommand) -> Result<Vec<OutgoingPacket>> {
         match cmd {
             DeviceCommand::SetEqBand { band_id, value_db } => {
+                if !value_db.is_finite() {
+                    bail!("EQ value must be finite");
+                }
                 let idx: usize = band_id.parse().context("EQ band must be 0..=9")?;
                 if idx >= 10 {
                     bail!("FiiO EQ band {idx} out of range 0..=9");
@@ -964,6 +984,9 @@ impl ProtocolSession for FiioControlSession {
                 )])
             }
             DeviceCommand::SetEqAll { values_db } => {
+                if values_db.iter().any(|v| !v.is_finite()) {
+                    bail!("EQ values must be finite");
+                }
                 let mut pkts = Vec::new();
                 for (idx, &v) in values_db.iter().take(10).enumerate() {
                     let clamped = v.clamp(-12.0, 12.0);

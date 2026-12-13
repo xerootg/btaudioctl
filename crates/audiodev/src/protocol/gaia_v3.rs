@@ -135,16 +135,19 @@ pub struct GaiaFrame {
 }
 
 pub fn build_packet(vendor_id: u16, feature: u8, pdu_type: u8, cmd: u8, payload: &[u8]) -> Vec<u8> {
-    let pdu_cmd = ((pdu_type & 0x07) << 5) | (cmd & 0x1f);
-    let mut pkt = Vec::with_capacity(8 + payload.len());
+    // Qualcomm GAIA v3 16-bit command_id: 7-bit feature | 2-bit PDU type | 7-bit specific ID.
+    let command_id: u16 = (u16::from(feature & 0x7f) << 9)
+        | (u16::from(pdu_type & 0x03) << 7)
+        | u16::from(cmd & 0x7f);
+    let len = payload.len().min(u8::MAX as usize);
+    let mut pkt = Vec::with_capacity(8 + len);
     pkt.push(SOF);
     pkt.push(VERSION_V3);
     pkt.push(0x00); // flags: no checksum, 8-bit length
-    pkt.push(payload.len() as u8);
+    pkt.push(len as u8);
     pkt.extend_from_slice(&vendor_id.to_be_bytes());
-    pkt.push(feature);
-    pkt.push(pdu_cmd);
-    pkt.extend_from_slice(payload);
+    pkt.extend_from_slice(&command_id.to_be_bytes());
+    pkt.extend_from_slice(&payload[..len]);
     pkt
 }
 
@@ -161,6 +164,10 @@ pub fn parse_frames_stream(data: &[u8]) -> (Vec<GaiaFrame>, usize) {
             continue;
         }
         let flags = data[pos + 2];
+        if (flags & !0x03) != 0 {
+            pos += 1;
+            continue;
+        }
         let has_checksum = (flags & 0x01) != 0;
         let len_ext = (flags & 0x02) != 0;
         let (header_len, payload_len) = if len_ext {
@@ -178,16 +185,27 @@ pub fn parse_frames_stream(data: &[u8]) -> (Vec<GaiaFrame>, usize) {
         if pos + total > data.len() {
             break;
         }
+        if has_checksum {
+            let xor = data[pos..pos + total - 1]
+                .iter()
+                .fold(0u8, |acc, &b| acc ^ b);
+            if xor != data[pos + total - 1] {
+                pos += 1;
+                continue;
+            }
+        }
         let v_off = header_len - 4;
         let vendor_id = u16::from_be_bytes([data[pos + v_off], data[pos + v_off + 1]]);
-        let feature = data[pos + v_off + 2];
-        let pdu_cmd = data[pos + v_off + 3];
+        let command_id = u16::from_be_bytes([data[pos + v_off + 2], data[pos + v_off + 3]]);
+        let feature = ((command_id >> 9) & 0x7f) as u8;
+        let pdu_type = ((command_id >> 7) & 0x03) as u8;
+        let specific_id = (command_id & 0x7f) as u8;
         let payload = data[pos + header_len..pos + header_len + payload_len].to_vec();
         out.push(GaiaFrame {
             vendor_id,
             feature,
-            pdu_type: (pdu_cmd >> 5) & 0x07,
-            specific_id: pdu_cmd & 0x1f,
+            pdu_type,
+            specific_id,
             payload,
         });
         pos += total;
@@ -503,6 +521,9 @@ impl ProtocolSession for GaiaV3Session {
         let mut decoded = Vec::new();
         for f in &frames {
             let line = render_frame(f);
+            if self.dump.len() >= 256 {
+                self.dump.remove(0);
+            }
             self.dump.push(line.clone());
             decoded.push(line);
             if self.absorb(f) {
@@ -722,6 +743,9 @@ impl ProtocolSession for GaiaV3Session {
                 )])
             }
             DeviceCommand::SetEqBand { band_id, value_db } => {
+                if !value_db.is_finite() {
+                    bail!("EQ value must be finite");
+                }
                 let idx: usize = band_id
                     .parse()
                     .with_context(|| format!("invalid GAIA EQ band '{band_id}'"))?;
@@ -743,6 +767,9 @@ impl ProtocolSession for GaiaV3Session {
                 )])
             }
             DeviceCommand::SetEqAll { values_db } => {
+                if values_db.iter().any(|v| !v.is_finite()) {
+                    bail!("EQ values must be finite");
+                }
                 let mut pkts = Vec::new();
                 for (idx, &v) in values_db.iter().enumerate() {
                     if idx < self.eq_bands.len() {

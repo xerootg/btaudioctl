@@ -71,6 +71,7 @@ assets = [
   ["README.md", "usr/share/doc/btaudioctl/", "644"],
   ["ARCHITECTURE.md", "usr/share/doc/btaudioctl/", "644"],
   ["CHANGELOG.md", "usr/share/doc/btaudioctl/", "644"],
+  ["docs/protocols.md", "usr/share/doc/btaudioctl/", "644"],
   ["contrib/aptx-adaptive/README.md", "usr/share/btaudioctl/aptx-adaptive/", "644"],
   ["contrib/aptx-adaptive/install-user-plugin.sh", "usr/share/btaudioctl/aptx-adaptive/", "755"],
   ["contrib/aptx-adaptive/build-system-overlay.sh", "usr/share/btaudioctl/aptx-adaptive/", "755"],

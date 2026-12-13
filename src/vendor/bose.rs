@@ -939,9 +939,10 @@ impl<T: Transport> VendorControl for BoseDevice<T> {
                     }
                     self.set_cnc(max - strength)
                 }
-                "anc" => self.update_audio_settings(|a| {
-                    a.anc_on = audiodev::schema::parse_bool(value).unwrap_or(a.anc_on);
-                }),
+                "anc" => {
+                    let on = audiodev::schema::parse_bool(value)?;
+                    self.update_audio_settings(|a| a.anc_on = on)
+                }
                 "auto-cnc" => {
                     let on = audiodev::schema::parse_bool(value)?;
                     self.update_audio_settings(|a| a.auto_cnc = on)
@@ -978,6 +979,9 @@ impl<T: Transport> VendorControl for BoseDevice<T> {
             VendorCommand::SetAutoPause(b) => self.set_auto_pause(*b),
             VendorCommand::SetEq { bass, mid, treble } => self.set_eq(*bass, *mid, *treble),
             VendorCommand::SetEqBand { band_id, value_db } => {
+                if !value_db.is_finite() {
+                    bail!("EQ value must be finite");
+                }
                 let band_num: u8 = match band_id.to_ascii_lowercase().as_str() {
                     "bass" | "0" => 0,
                     "mid" | "1" => 1,

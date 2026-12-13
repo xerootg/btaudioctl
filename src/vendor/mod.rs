@@ -11,7 +11,7 @@ use crate::bluez;
 use anyhow::{anyhow, bail, Result};
 use audiodev::protocol::ProtocolSession;
 use audiodev::schema::{
-    ChannelSpec, DeviceCommand, DeviceDescriptor, DeviceState, EqBand, OutgoingPacket, ProtocolId,
+    DeviceCommand, DeviceDescriptor, DeviceState, EqBand, OutgoingPacket, ProtocolId,
     SettingKind as CoreKind, SettingValue as CoreValue, TransportKind,
 };
 use serde::Serialize;
@@ -138,14 +138,22 @@ pub struct SansIoRfcommControl {
 }
 
 impl SansIoRfcommControl {
+    fn channels_for(kind: VendorKind) -> &'static [u8] {
+        match kind {
+            VendorKind::Bose => &audiodev::protocol::bose_bmap::CHANNELS,
+            VendorKind::Gaia => &audiodev::protocol::gaia_v3::CHANNELS,
+            VendorKind::Qudelix => &[1, 2, 3],
+            VendorKind::Fiio => &[1, 2, 5],
+            VendorKind::Surface => &[1, 2, 4],
+            VendorKind::Aap => &[],
+        }
+    }
+
     pub fn connect(kind: VendorKind, address: &str, desc: &DeviceDescriptor) -> Result<Self> {
-        let channels: Vec<u8> = match audiodev::detect(desc).channel {
-            ChannelSpec::Rfcomm { channels, .. } if !channels.is_empty() => channels,
-            _ => vec![1, 2, 5, 6],
-        };
-        let timeout = Duration::from_secs(2);
+        let channels = Self::channels_for(kind);
+        let timeout = Duration::from_millis(600);
         let mut errors = Vec::new();
-        for ch in channels {
+        for &ch in channels {
             match rfcomm::RfcommSocket::connect(address, ch, timeout) {
                 Ok(sock) => {
                     let session = audiodev::open_session(kind.protocol_id(), desc);
@@ -155,8 +163,14 @@ impl SansIoRfcommControl {
                         session,
                     };
                     let init = ctrl.session.initial_packets();
-                    let _ = ctrl.send_packets(&init);
-                    return Ok(ctrl);
+                    match ctrl.send_packets(&init) {
+                        Ok(()) if ctrl.session.state().ready => return Ok(ctrl),
+                        Ok(()) => errors.push(format!(
+                            "channel {ch}: connected but gave no {} reply",
+                            kind.label()
+                        )),
+                        Err(e) => errors.push(format!("channel {ch}: {e:#}")),
+                    }
                 }
                 Err(e) => errors.push(format!("channel {ch}: {e:#}")),
             }
@@ -175,17 +189,24 @@ impl SansIoRfcommControl {
             let settle = p.settle_ms.max(80) as u64;
             std::thread::sleep(Duration::from_millis(settle));
             let reads = if p.expect_burst { 8 } else { 2 };
-            for _ in 0..reads {
-                match self.sock.recv(&mut buf, true) {
-                    Ok(0) | Err(_) => break,
+            for i in 0..reads {
+                match self.sock.recv(&mut buf, i > 0) {
+                    Ok(0) => bail!("headset closed the control channel"),
                     Ok(n) => {
                         let out = self.session.feed_bytes(&buf[..n]);
-                        if !out.outgoing.is_empty() {
-                            for reply in &out.outgoing {
-                                let _ = self.sock.send(&reply.bytes);
-                            }
+                        for reply in &out.outgoing {
+                            self.sock.send(&reply.bytes)?;
                         }
                     }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        break
+                    }
+                    Err(e) => return Err(e.into()),
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
@@ -202,7 +223,27 @@ impl VendorControl for SansIoRfcommControl {
     fn status(&mut self) -> Result<VendorStatus> {
         let refresh = self.session.refresh_packets();
         if !refresh.is_empty() {
-            let _ = self.send_packets(&refresh);
+            self.send_packets(&refresh)?;
+        } else {
+            // Drain any unsolicited notifications and detect peer disconnect.
+            let mut buf = [0u8; 4096];
+            loop {
+                match self.sock.recv(&mut buf, true) {
+                    Ok(0) => bail!("headset closed the control channel"),
+                    Ok(n) => {
+                        let _ = self.session.feed_bytes(&buf[..n]);
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        break
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
         }
         Ok(VendorStatus::from_device_state(&self.session.state()))
     }

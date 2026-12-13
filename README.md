@@ -59,12 +59,15 @@ btaudioctl aptx ttp sink                      # default | sink: time-to-play tar
 btaudioctl aptx --apply                       # restart WirePlumber + reconnect so changes take effect
 ```
 
-Vendor controls, the things the phone app does (Bose QC Ultra Headphones 2nd
-Gen; AirPods, Beats and other Apple-made headsets over AAP):
+Vendor controls, the things the phone app does — backed by the shared sans-IO
+`crates/audiodev` library (also exposed to Android/Kotlin via
+`crates/audiodev-uniffi`): Bose BMAP (QC Ultra Headphones 2nd Gen), Apple AAP
+(AirPods & Beats), Qualcomm GAIA v3 (Sennheiser), Bluetooth DACs (Qudelix QX,
+FiiO Control), and Microsoft Surface Headphones:
 
 ```
 btaudioctl vendor <device>             # battery per bud, mode, ANC, ... and every named setting
-btaudioctl vendor <device> --dump      # every protocol frame, decoded as far as known (docs/bose-bmap.md, docs/apple-aap.md)
+btaudioctl vendor <device> --dump      # every protocol frame, decoded as far as known (docs/protocols.md)
 btaudioctl mode <device> aware         # Bose: quiet | aware | immersion | cinema | <custom profile>
 btaudioctl mode <device> transparency  # Apple: off | noise cancellation | transparency | adaptive
 btaudioctl anc <device> 7              # noise cancelling strength 0 (ambient) .. 10 (max)
@@ -72,9 +75,11 @@ btaudioctl spatial <device> head       # off | room | head
 btaudioctl sidetone <device> high      # off | low | medium | high
 btaudioctl toggle <device> wind on     # wind | anc | multipoint | autopause
 btaudioctl eq <device> 3 0 -2          # bass mid treble, -10..10
-btaudioctl set <device> <key> <value>  # anything else the headset reports: `vendor` lists the keys
+btaudioctl eq-band <device> 0 3.5      # adjust any single band of a 3/5/10-band EQ
+btaudioctl set <device> <key> <value>  # anything else the device reports: `vendor` lists the keys
 btaudioctl set <device> hold-left siri # e.g. AirPods: conversation-awareness on, chime-volume 60,
                                        #   mode-cycle anc,transparency, name "Buds", ear-detection off
+btaudioctl protocols                   # print Markdown protocol & capability catalog
 ```
 
 All of these are in the tray menu too, under the headset's entry. Left-click

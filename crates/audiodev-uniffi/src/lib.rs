@@ -649,13 +649,17 @@ impl AudioDeviceSession {
     }
 
     pub fn protocol(&self) -> FfiProtocolId {
-        self.inner.lock().unwrap().protocol().into()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .protocol()
+            .into()
     }
 
     pub fn initial_packets(&self) -> Vec<FfiOutgoingPacket> {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .initial_packets()
             .into_iter()
             .map(Into::into)
@@ -665,7 +669,7 @@ impl AudioDeviceSession {
     pub fn refresh_packets(&self) -> Vec<FfiOutgoingPacket> {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .refresh_packets()
             .into_iter()
             .map(Into::into)
@@ -673,11 +677,19 @@ impl AudioDeviceSession {
     }
 
     pub fn feed_bytes(&self, bytes: Vec<u8>) -> FfiFeedOutcome {
-        self.inner.lock().unwrap().feed_bytes(&bytes).into()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .feed_bytes(&bytes)
+            .into()
     }
 
     pub fn state(&self) -> FfiDeviceState {
-        self.inner.lock().unwrap().state().into()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state()
+            .into()
     }
 
     pub fn build_command(
@@ -686,7 +698,7 @@ impl AudioDeviceSession {
     ) -> Result<Vec<FfiOutgoingPacket>, AudioDevError> {
         self.inner
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .build_command(&cmd.into())
             .map(|pkts| pkts.into_iter().map(Into::into).collect())
             .map_err(|e| AudioDevError::Command {
@@ -695,10 +707,16 @@ impl AudioDeviceSession {
     }
 
     pub fn dump_lines(&self) -> Vec<String> {
-        self.inner.lock().unwrap().dump_lines()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .dump_lines()
     }
 
     pub fn describe_markdown(&self) -> String {
-        self.inner.lock().unwrap().describe_markdown()
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .describe_markdown()
     }
 }

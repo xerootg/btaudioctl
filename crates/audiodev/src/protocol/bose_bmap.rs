@@ -295,8 +295,9 @@ pub fn parse_frames_stream(data: &[u8]) -> (Vec<Frame>, usize) {
     while pos + 4 <= data.len() {
         let op = data[pos + 2] & 0x0f;
         if op > OP_PROCESSING {
-            // Skip malformed byte and stop this burst cleanly.
-            break;
+            // Skip malformed byte so the stream resyncs instead of stalling.
+            pos += 1;
+            continue;
         }
         let len = data[pos + 3] as usize;
         if pos + 4 + len > data.len() {
@@ -802,14 +803,20 @@ impl BoseBmapSession {
         }
     }
 
-    fn current_audio_settings(&self) -> AudioSettings {
-        self.audio.unwrap_or(AudioSettings {
-            cnc: self.cnc.unwrap_or(0),
-            auto_cnc: false,
-            spatial: 0,
-            wind_block: false,
-            anc_on: true,
-        })
+    fn build_audio_update(
+        &mut self,
+        f: impl FnOnce(&mut AudioSettings),
+    ) -> Result<Vec<OutgoingPacket>> {
+        let Some(mut s) = self.audio else {
+            bail!("audio settings not received from headset yet");
+        };
+        f(&mut s);
+        self.audio = Some(s);
+        self.cnc = Some(s.cnc);
+        Ok(vec![OutgoingPacket::rfcomm(
+            packet(addr::AUDIO_SETTINGS, OP_SETGET, &s.build()),
+            false,
+        )])
     }
 
     fn build_settings(&self) -> Vec<Setting> {
@@ -1020,17 +1027,6 @@ impl BoseBmapSession {
             writable: true,
         })
     }
-
-    fn build_audio_update(&mut self, f: impl FnOnce(&mut AudioSettings)) -> Vec<OutgoingPacket> {
-        let mut s = self.current_audio_settings();
-        f(&mut s);
-        self.audio = Some(s);
-        self.cnc = Some(s.cnc);
-        vec![OutgoingPacket::rfcomm(
-            packet(addr::AUDIO_SETTINGS, OP_SETGET, &s.build()),
-            false,
-        )]
-    }
 }
 
 impl ProtocolSession for BoseBmapSession {
@@ -1090,6 +1086,9 @@ impl ProtocolSession for BoseBmapSession {
         let mut last_error = None;
         for f in &frames {
             let line = render_frame(f);
+            if self.dump.len() >= 256 {
+                self.dump.remove(0);
+            }
             self.dump.push(line.clone());
             decoded.push(line);
             if f.op == OP_ERROR {
@@ -1187,22 +1186,22 @@ impl ProtocolSession for BoseBmapSession {
                     bail!("noise cancelling level must be 0..={}", self.cnc_max);
                 }
                 let raw = *raw_level;
-                Ok(self.build_audio_update(|a| a.cnc = raw))
+                self.build_audio_update(|a| a.cnc = raw)
             }
             DeviceCommand::SetAnc { enabled } => {
                 let on = *enabled;
-                Ok(self.build_audio_update(|a| a.anc_on = on))
+                self.build_audio_update(|a| a.anc_on = on)
             }
             DeviceCommand::SetSpatial { level } => {
                 if *level > 2 {
                     bail!("spatial level must be 0 (off), 1 (room), or 2 (head)");
                 }
                 let s = *level;
-                Ok(self.build_audio_update(|a| a.spatial = s))
+                self.build_audio_update(|a| a.spatial = s)
             }
             DeviceCommand::SetWindBlock { enabled } => {
                 let on = *enabled;
-                Ok(self.build_audio_update(|a| a.wind_block = on))
+                self.build_audio_update(|a| a.wind_block = on)
             }
             DeviceCommand::SetSidetone { level } => {
                 if *level > 3 {
@@ -1229,6 +1228,9 @@ impl ProtocolSession for BoseBmapSession {
                 )])
             }
             DeviceCommand::SetEqBand { band_id, value_db } => {
+                if !value_db.is_finite() {
+                    bail!("EQ value must be finite");
+                }
                 let band_num: u8 = match band_id.to_ascii_lowercase().as_str() {
                     "bass" | "0" => 0,
                     "mid" | "1" => 1,
@@ -1255,13 +1257,19 @@ impl ProtocolSession for BoseBmapSession {
                 if values_db.len() != 3 {
                     bail!("Bose EQ expects 3 bands (bass, mid, treble)");
                 }
-                let mut pkts = Vec::with_capacity(3);
+                let mut validated = [0i8; 3];
                 for (idx, val) in values_db.iter().enumerate() {
+                    if !val.is_finite() {
+                        bail!("EQ values must be finite");
+                    }
                     let v = val.round() as i32;
                     if !(-10..=10).contains(&v) {
                         bail!("EQ values must be within -10..=10");
                     }
-                    let val_i8 = v as i8;
+                    validated[idx] = v as i8;
+                }
+                let mut pkts = Vec::with_capacity(3);
+                for (idx, val_i8) in validated.into_iter().enumerate() {
                     if let Some(b) = self.eq.iter_mut().find(|b| b.id == idx as u8) {
                         b.value = val_i8;
                     }
@@ -1288,7 +1296,7 @@ impl ProtocolSession for BoseBmapSession {
                 }),
                 "auto-cnc" => {
                     let on = parse_bool(value)?;
-                    Ok(self.build_audio_update(|a| a.auto_cnc = on))
+                    self.build_audio_update(|a| a.auto_cnc = on)
                 }
                 "wind-block" | "wind" => self.build_command(&DeviceCommand::SetWindBlock {
                     enabled: parse_bool(value)?,

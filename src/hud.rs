@@ -1108,7 +1108,13 @@ impl Hud {
                             value_db: down_val,
                         },
                     }))),
-                text(format!("{:+.0}", band.value_db)).size(11).color(WHITE),
+                text(if (band.value_db - band.value_db.round()).abs() < 0.05 {
+                    format!("{:+.0}", band.value_db)
+                } else {
+                    format!("{:+.1}", band.value_db)
+                })
+                .size(11)
+                .color(WHITE),
                 text(&band.label).size(11).color(GREY),
             ]
             .spacing(3)

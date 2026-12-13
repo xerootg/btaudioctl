@@ -139,6 +139,9 @@ impl ProtocolSession for SurfaceHeadphonesSession {
             };
         }
         let line = format!("surface raw ({} B): {}", bytes.len(), hex_bytes(bytes));
+        if self.dump.len() >= 256 {
+            self.dump.remove(0);
+        }
         self.dump.push(line.clone());
         self.ready = true;
         FeedOutcome {
@@ -327,6 +330,9 @@ impl ProtocolSession for SurfaceHeadphonesSession {
                 )])
             }
             DeviceCommand::SetEqBand { band_id, value_db } => {
+                if !value_db.is_finite() {
+                    bail!("EQ value must be finite");
+                }
                 let idx: usize = band_id.parse().context("EQ band must be 0..=4")?;
                 if idx >= 5 {
                     bail!("Surface EQ band {idx} out of range 0..=4");
@@ -339,8 +345,14 @@ impl ProtocolSession for SurfaceHeadphonesSession {
                 )])
             }
             DeviceCommand::SetEqAll { values_db } => {
+                if values_db.len() != 5 {
+                    bail!("Surface Headphones EQ expects 5 bands");
+                }
+                if values_db.iter().any(|v| !v.is_finite()) {
+                    bail!("EQ values must be finite");
+                }
                 let mut payload = Vec::with_capacity(5);
-                for (i, &v) in values_db.iter().take(5).enumerate() {
+                for (i, &v) in values_db.iter().enumerate() {
                     let clamped = v.clamp(-6.0, 6.0).round();
                     self.eq_bands[i] = clamped;
                     payload.push((clamped as i8) as u8);

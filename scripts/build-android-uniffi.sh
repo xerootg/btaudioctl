@@ -40,7 +40,9 @@ fi
 echo "==> Generating UniFFI Kotlin bindings -> $OUT_KT"
 mkdir -p "$OUT_KT"
 cargo run -p audiodev-uniffi --features bindgen-cli --bin uniffi-bindgen -- \
-  generate --library "$DEBUG_HOST_LIB" --language kotlin --out-dir "$OUT_KT"
+  generate --library "$DEBUG_HOST_LIB" --language kotlin \
+  --config "$ROOT_DIR/crates/audiodev-uniffi/uniffi.toml" \
+  --out-dir "$OUT_KT"
 
 if [[ "${SKIP_ANDROID:-0}" == "1" ]]; then
   echo "==> SKIP_ANDROID=1: skipping Android NDK cross-compilation"
@@ -88,7 +90,8 @@ build_abi() {
   cp "$ROOT_DIR/target/$target/release/libaudiodev_uniffi.so" "$OUT_JNI/$abi/libaudiodev_uniffi.so"
 }
 
-for abi in $ANDROID_ABIS; do
+read -ra ABI_LIST <<< "$ANDROID_ABIS"
+for abi in "${ABI_LIST[@]}"; do
   case "$abi" in
     arm64-v8a)   build_abi "$abi" aarch64-linux-android     aarch64-linux-android     AARCH64_LINUX_ANDROID ;;
     armeabi-v7a) build_abi "$abi" armv7-linux-androideabi   armv7a-linux-androideabi  ARMV7_LINUX_ANDROIDEABI ;;

@@ -44,4 +44,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y shellcheck
-      - run: shellcheck -S warning contrib/aptx-adaptive/*.sh
+      - run: shellcheck -S warning contrib/aptx-adaptive/*.sh scripts/build-android-uniffi.sh

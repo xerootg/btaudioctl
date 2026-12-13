@@ -15,6 +15,7 @@ use protocol::{
     bt_dac::{FiioControlSession, QudelixQxSession},
     gaia_v3::GaiaV3Session,
     generic::GenericAudioSession,
+    sennheiser_nautilus::SennheiserNautilusSession,
     surface::SurfaceHeadphonesSession,
     ProtocolSession,
 };
@@ -22,16 +23,15 @@ use schema::{ChannelSpec, DeviceDescriptor, ProtocolId, ProtocolMatch};
 
 /// Match a connected audio device against all registered protocol adapters.
 ///
-/// Order prefers explicit vendor UUIDs/VIDs (Bose, Apple, Qualcomm/Sennheiser,
-/// Surface, Qudelix, FiiO) before falling back to [`ProtocolId::GenericAudio`].
+/// Order prefers unambiguous vendor UUIDs/names (Sennheiser Nautilus, Apple AAP,
+/// Qudelix, FiiO, Microsoft Surface, Qualcomm/Sennheiser GAIA) before Bose BMAP
+/// (whose RFCOMM UUID overlaps Apple's MFi iAP2 UUID on Android where VID is unavailable)
+/// and finally [`ProtocolId::GenericAudio`].
 pub fn detect(desc: &DeviceDescriptor) -> ProtocolMatch {
-    if let Some(m) = protocol::bose_bmap::detect(desc) {
+    if let Some(m) = protocol::sennheiser_nautilus::detect(desc) {
         return m;
     }
     if let Some(m) = protocol::apple_aap::detect(desc) {
-        return m;
-    }
-    if let Some(m) = protocol::surface::detect(desc) {
         return m;
     }
     if let Some(m) = protocol::bt_dac::detect_qudelix(desc) {
@@ -40,7 +40,13 @@ pub fn detect(desc: &DeviceDescriptor) -> ProtocolMatch {
     if let Some(m) = protocol::bt_dac::detect_fiio(desc) {
         return m;
     }
+    if let Some(m) = protocol::surface::detect(desc) {
+        return m;
+    }
     if let Some(m) = protocol::gaia_v3::detect(desc) {
+        return m;
+    }
+    if let Some(m) = protocol::bose_bmap::detect(desc) {
         return m;
     }
     ProtocolMatch {
@@ -64,6 +70,7 @@ pub fn open_session(protocol: ProtocolId, desc: &DeviceDescriptor) -> Box<dyn Pr
         ProtocolId::BoseBmap => Box::new(BoseBmapSession::new(desc)),
         ProtocolId::AppleAap => Box::new(AppleAapSession::new(desc)),
         ProtocolId::QualcommGaia => Box::new(GaiaV3Session::new(desc)),
+        ProtocolId::SennheiserNautilus => Box::new(SennheiserNautilusSession::new(desc)),
         ProtocolId::QudelixQx => Box::new(QudelixQxSession::new(desc)),
         ProtocolId::FiioControl => Box::new(FiioControlSession::new(desc)),
         ProtocolId::MicrosoftSurface => Box::new(SurfaceHeadphonesSession::new(desc)),
@@ -127,12 +134,82 @@ mod tests {
     }
 
     #[test]
+    fn real_android_uuids_do_not_misclassify_momentum3_surface_bose_or_car() {
+        // MOMENTUM 3 advertises both iAP2 (00000000-deca-fade-...) and Nautilus SPP.
+        let m3 = DeviceDescriptor {
+            name: "MOMENTUM 3".into(),
+            service_uuids: vec![
+                "00000000-deca-fade-deca-deafdecacaff".into(),
+                "1ddce62a-ecb1-4455-8153-0743c87aec9f".into(),
+                "931c7e8a-540f-4686-b798-e8df0a2ad9f7".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(detect(&m3).protocol, ProtocolId::SennheiserNautilus);
+
+        // Surface Headphones advertises Qualcomm GAIA UUID over Classic RFCOMM.
+        let surface = DeviceDescriptor {
+            name: "Surface Headphones".into(),
+            service_uuids: vec!["00001107-d102-11e1-9b23-00025b00a5a5".into()],
+            ..Default::default()
+        };
+        let sm = detect(&surface);
+        assert_eq!(sm.protocol, ProtocolId::MicrosoftSurface);
+        assert!(
+            matches!(sm.channel, ChannelSpec::Rfcomm { ref uuid, .. } if uuid == "00001107-d102-11e1-9b23-00025b00a5a5")
+        );
+
+        // Renamed Bose headset without vendor_id still resolves to Bose BMAP.
+        let renamed_bose = DeviceDescriptor {
+            name: "Mossy Music".into(),
+            service_uuids: vec![
+                "00000000-deca-fade-deca-deafdecacaff".into(),
+                "00001101-0000-1000-8000-00805f9b34fb".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(detect(&renamed_bose).protocol, ProtocolId::BoseBmap);
+
+        // Alexa-enabled Bose headset (QC35 II / NC 700) without vendor_id still matches Bose.
+        let alexa_bose = DeviceDescriptor {
+            name: "Bose NC 700".into(),
+            service_uuids: vec![
+                "00000000-deca-fade-deca-deafdecacaff".into(),
+                "931c7e8a-540f-4686-b798-e8df0a2ad9f7".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(detect(&alexa_bose).protocol, ProtocolId::BoseBmap);
+
+        // Surface PC with no GAIA UUID does NOT falsely match Surface Headphones.
+        let surface_pc = DeviceDescriptor {
+            name: "Surface Pro 9".into(),
+            vendor_id: Some(0x0006),
+            service_uuids: vec!["00001101-0000-1000-8000-00805f9b34fb".into()],
+            ..Default::default()
+        };
+        assert_eq!(detect(&surface_pc).protocol, ProtocolId::GenericAudio);
+
+        // Automotive head unit with iAP2 + Android Auto UUID does NOT falsely match Bose.
+        let car = DeviceDescriptor {
+            name: "Kia".into(),
+            service_uuids: vec![
+                "00000000-deca-fade-deca-deafdecacaff".into(),
+                "4de17a00-52cb-11e6-bdf4-0800200c9a66".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(detect(&car).protocol, ProtocolId::GenericAudio);
+    }
+
+    #[test]
     fn all_protocols_markdown_contains_every_protocol() {
         let md = all_protocols_markdown();
         for p in [
             ProtocolId::BoseBmap,
             ProtocolId::AppleAap,
             ProtocolId::QualcommGaia,
+            ProtocolId::SennheiserNautilus,
             ProtocolId::QudelixQx,
             ProtocolId::FiioControl,
             ProtocolId::MicrosoftSurface,

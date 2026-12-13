@@ -8,6 +8,7 @@ pub mod bose_bmap;
 pub mod bt_dac;
 pub mod gaia_v3;
 pub mod generic;
+pub mod sennheiser_nautilus;
 pub mod surface;
 
 use crate::markdown::{render_device_markdown, ProtocolDoc};
@@ -51,6 +52,7 @@ pub fn protocol_docs() -> Vec<ProtocolDoc> {
         bose_bmap::protocol_doc(),
         apple_aap::protocol_doc(),
         gaia_v3::protocol_doc(),
+        sennheiser_nautilus::protocol_doc(),
         bt_dac::qudelix_doc(),
         bt_dac::fiio_doc(),
         surface::protocol_doc(),

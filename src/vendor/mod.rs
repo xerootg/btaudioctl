@@ -22,8 +22,10 @@ pub enum VendorKind {
     Bose,
     /// Apple Accessory Protocol: AirPods, Beats and other Apple-made headsets.
     Aap,
-    /// Qualcomm GAIA v3: Sennheiser Momentum 4 / Accentum / MTW & GAIA headsets.
+    /// Qualcomm GAIA v1/v2/v3: Sennheiser Momentum 4 / Accentum / MTW & GAIA headsets.
     Gaia,
+    /// Sennheiser Nautilus: MOMENTUM 3, PXC 550, MB 660, Adapt 660.
+    SennheiserNautilus,
     /// Qudelix QX Bluetooth/USB DACs (Qudelix 5K & family).
     Qudelix,
     /// FiiO Control Bluetooth/USB DACs (BTR5/7/15/17, UTWS, KA).
@@ -38,6 +40,7 @@ impl VendorKind {
             VendorKind::Bose => "Bose",
             VendorKind::Aap => "Apple",
             VendorKind::Gaia => "Sennheiser / GAIA",
+            VendorKind::SennheiserNautilus => "Sennheiser",
             VendorKind::Qudelix => "Qudelix",
             VendorKind::Fiio => "FiiO",
             VendorKind::Surface => "Surface",
@@ -49,6 +52,7 @@ impl VendorKind {
             VendorKind::Bose => ProtocolId::BoseBmap,
             VendorKind::Aap => ProtocolId::AppleAap,
             VendorKind::Gaia => ProtocolId::QualcommGaia,
+            VendorKind::SennheiserNautilus => ProtocolId::SennheiserNautilus,
             VendorKind::Qudelix => ProtocolId::QudelixQx,
             VendorKind::Fiio => ProtocolId::FiioControl,
             VendorKind::Surface => ProtocolId::MicrosoftSurface,
@@ -60,6 +64,7 @@ impl VendorKind {
             ProtocolId::BoseBmap => Some(VendorKind::Bose),
             ProtocolId::AppleAap => Some(VendorKind::Aap),
             ProtocolId::QualcommGaia => Some(VendorKind::Gaia),
+            ProtocolId::SennheiserNautilus => Some(VendorKind::SennheiserNautilus),
             ProtocolId::QudelixQx => Some(VendorKind::Qudelix),
             ProtocolId::FiioControl => Some(VendorKind::Fiio),
             ProtocolId::MicrosoftSurface => Some(VendorKind::Surface),
@@ -115,7 +120,11 @@ pub fn open(
             Ok(Box::new(bose::connect(address)?))
         }
         VendorKind::Aap => Ok(Box::new(aap::connect(address)?)),
-        VendorKind::Gaia | VendorKind::Qudelix | VendorKind::Fiio | VendorKind::Surface => {
+        VendorKind::Gaia
+        | VendorKind::SennheiserNautilus
+        | VendorKind::Qudelix
+        | VendorKind::Fiio
+        | VendorKind::Surface => {
             let desc = DeviceDescriptor {
                 name: kind.label().to_string(),
                 address: Some(address.to_string()),
@@ -142,9 +151,10 @@ impl SansIoRfcommControl {
         match kind {
             VendorKind::Bose => &audiodev::protocol::bose_bmap::CHANNELS,
             VendorKind::Gaia => &audiodev::protocol::gaia_v3::CHANNELS,
+            VendorKind::SennheiserNautilus => &audiodev::protocol::sennheiser_nautilus::CHANNELS,
             VendorKind::Qudelix => &[1, 2, 3],
             VendorKind::Fiio => &[1, 2, 5],
-            VendorKind::Surface => &[1, 2, 4],
+            VendorKind::Surface => &[1, 2, 4, 6],
             VendorKind::Aap => &[],
         }
     }
@@ -184,9 +194,15 @@ impl SansIoRfcommControl {
 
     fn send_packets(&mut self, pkts: &[OutgoingPacket]) -> Result<()> {
         let mut buf = [0u8; 4096];
-        for p in pkts {
+        let mut queue: std::collections::VecDeque<OutgoingPacket> = pkts.iter().cloned().collect();
+        let mut sent = 0usize;
+        while sent < 64 {
+            let Some(p) = queue.pop_front() else {
+                break;
+            };
+            sent += 1;
             self.sock.send(&p.bytes)?;
-            let settle = p.settle_ms.max(80) as u64;
+            let settle = p.settle_ms.max(40) as u64;
             std::thread::sleep(Duration::from_millis(settle));
             let reads = if p.expect_burst { 8 } else { 2 };
             for i in 0..reads {
@@ -194,8 +210,8 @@ impl SansIoRfcommControl {
                     Ok(0) => bail!("headset closed the control channel"),
                     Ok(n) => {
                         let out = self.session.feed_bytes(&buf[..n]);
-                        for reply in &out.outgoing {
-                            self.sock.send(&reply.bytes)?;
+                        for reply in out.outgoing {
+                            queue.push_back(reply);
                         }
                     }
                     Err(e)
@@ -208,7 +224,9 @@ impl SansIoRfcommControl {
                     }
                     Err(e) => return Err(e.into()),
                 }
-                std::thread::sleep(Duration::from_millis(40));
+                if i + 1 < reads {
+                    std::thread::sleep(Duration::from_millis(30));
+                }
             }
         }
         Ok(())
@@ -227,11 +245,13 @@ impl VendorControl for SansIoRfcommControl {
         } else {
             // Drain any unsolicited notifications and detect peer disconnect.
             let mut buf = [0u8; 4096];
+            let mut replies = Vec::new();
             loop {
                 match self.sock.recv(&mut buf, true) {
                     Ok(0) => bail!("headset closed the control channel"),
                     Ok(n) => {
-                        let _ = self.session.feed_bytes(&buf[..n]);
+                        let out = self.session.feed_bytes(&buf[..n]);
+                        replies.extend(out.outgoing);
                     }
                     Err(e)
                         if matches!(
@@ -243,6 +263,9 @@ impl VendorControl for SansIoRfcommControl {
                     }
                     Err(e) => return Err(e.into()),
                 }
+            }
+            if !replies.is_empty() {
+                self.send_packets(&replies)?;
             }
         }
         Ok(VendorStatus::from_device_state(&self.session.state()))

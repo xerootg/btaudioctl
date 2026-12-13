@@ -77,6 +77,16 @@ pub fn is_verified(pid: u16) -> bool {
     matches!(pid, 0x4082 | 0x4083)
 }
 
+/// Known non-Bose service UUIDs that may co-occur with Apple iAP2 (`00000000-deca-fade-...`).
+const NON_BOSE_UUIDS: [&str; 3] = [
+    // Sennheiser Nautilus SPP (MOMENTUM 3 / PXC 550 / MB 660)
+    "1ddce62a-ecb1-4455-8153-0743c87aec9f",
+    // Sony MDR control protocol UUID
+    "96cc203e-5068-46ad-b32d-e316f5e069ba",
+    // Android Auto / automotive head-unit service
+    "4de17a00-52cb-11e6-bdf4-0800200c9a66",
+];
+
 pub fn detect(desc: &DeviceDescriptor) -> Option<ProtocolMatch> {
     let has_uuid = desc
         .service_uuids
@@ -89,6 +99,14 @@ pub fn detect(desc: &DeviceDescriptor) -> Option<ProtocolMatch> {
         if vid != VENDOR_ID {
             return None;
         }
+    } else if desc
+        .service_uuids
+        .iter()
+        .any(|u| NON_BOSE_UUIDS.iter().any(|bad| u.eq_ignore_ascii_case(bad)))
+    {
+        // 00000000-deca-fade-deca-deafdecacaff is also Apple's MFi iAP2 UUID, so do not claim
+        // devices that advertise another vendor's control UUID when vendor_id is unavailable.
+        return None;
     }
     let verified = desc.product_id.map(is_verified).unwrap_or(true);
     let hint = desc

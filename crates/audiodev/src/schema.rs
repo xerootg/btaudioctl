@@ -25,8 +25,10 @@ pub enum ProtocolId {
     BoseBmap,
     /// Apple Accessory Protocol (AAP) over L2CAP PSM 0x1001.
     AppleAap,
-    /// Qualcomm GAIA v3 over RFCOMM or GATT (Sennheiser, Qualcomm-based headsets & DACs).
+    /// Qualcomm GAIA v1/v2/v3 over RFCOMM or GATT (Sennheiser M4/Accentum, Qualcomm/CSR headsets).
     QualcommGaia,
+    /// Sennheiser Nautilus over RFCOMM SPP (MOMENTUM 3, PXC 550, MB 660, Adapt 660).
+    SennheiserNautilus,
     /// Qudelix QX protocol over RFCOMM SPP / USB HID (Qudelix 5K & family).
     QudelixQx,
     /// FiiO Control protocol over RFCOMM SPP / GATT / USB HID (BTR5/7/15/17, UTWS, KA series).
@@ -43,6 +45,7 @@ impl ProtocolId {
             ProtocolId::BoseBmap => "bose-bmap",
             ProtocolId::AppleAap => "apple-aap",
             ProtocolId::QualcommGaia => "qualcomm-gaia",
+            ProtocolId::SennheiserNautilus => "sennheiser-nautilus",
             ProtocolId::QudelixQx => "qudelix-qx",
             ProtocolId::FiioControl => "fiio-control",
             ProtocolId::MicrosoftSurface => "microsoft-surface",
@@ -54,7 +57,8 @@ impl ProtocolId {
         match self {
             ProtocolId::BoseBmap => "Bose BMAP",
             ProtocolId::AppleAap => "Apple AAP",
-            ProtocolId::QualcommGaia => "Qualcomm GAIA v3",
+            ProtocolId::QualcommGaia => "Qualcomm GAIA",
+            ProtocolId::SennheiserNautilus => "Sennheiser Nautilus",
             ProtocolId::QudelixQx => "Qudelix QX",
             ProtocolId::FiioControl => "FiiO Control",
             ProtocolId::MicrosoftSurface => "Microsoft Surface",
@@ -67,6 +71,7 @@ impl ProtocolId {
             ProtocolId::BoseBmap => "Bose",
             ProtocolId::AppleAap => "Apple",
             ProtocolId::QualcommGaia => "Qualcomm / Sennheiser",
+            ProtocolId::SennheiserNautilus => "Sennheiser",
             ProtocolId::QudelixQx => "Qudelix",
             ProtocolId::FiioControl => "FiiO",
             ProtocolId::MicrosoftSurface => "Microsoft",

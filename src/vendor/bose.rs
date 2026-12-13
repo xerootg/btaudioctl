@@ -266,21 +266,19 @@ pub fn decode_frame(f: &Frame) -> Decoded {
                         ),
                     ));
                 }
-                if p.len() >= 48 {
+                if p.len() >= 44 {
                     fields.push((
                         "flags",
                         format!("custom {} configured {} enabled {}", p[3], p[4], p[5]),
                     ));
-                    fields.push((
-                        "mask",
-                        format!(
-                            "{:#04x} (tentative: which settings the slot overrides)",
-                            p[41]
-                        ),
-                    ));
+                    fields.push(("mask", format!("{:#04x} (mutability bitmask)", p[41])));
+                    let reserved = p.get(45).map(|b| format!("{b:02x}")).unwrap_or_default();
+                    let extra = p.get(48..).map(hex).unwrap_or_default();
                     fields.push((
                         "tail",
-                        format!("{} (unknown)", hex(&p[38..41]) + " .. " + &hex(&p[47..])),
+                        format!("{} .. {} {}", hex(&p[38..41]), reserved, extra)
+                            .trim_end()
+                            .to_string(),
                     ));
                 }
             } else if let Some(i) = b(0) {
@@ -486,16 +484,17 @@ pub fn parse_mode_config(p: &[u8]) -> Option<Mode> {
 }
 
 /// Layout of a 48-byte mode slot frame (captured on a QC Ultra 2nd Gen):
-/// `[0] slot  [1] 0  [2] icon  [3] custom  [4] configured  [5] enabled
-/// [6..38] name (NUL-padded)  [38..41] 0  [41] mask?  [42..47] cnc, auto_cnc,
-/// spatial, wind_block, anc_on  [47] 1`. Shorter frames (older firmware,
-/// bosectl's layout) carry the name at `[3..35]` and no settings.
+/// `[0] slot  [1..3] prompt  [3] user_configurable  [4] configured  [5] favorite
+/// [6..38] name (NUL-padded)  [38..41] 0  [41] mutability_mask  [42] cnc
+/// [43] auto_cnc  [44] spatial  [45] reserved  [46] wind_block  [47] anc_on`.
+/// Shorter frames (older firmware) carry the name at `[3..35]` and no settings.
 fn parse_mode_config_full(p: &[u8]) -> Option<Mode> {
     if p.len() < 6 {
         return None;
     }
     let idx = p[0];
-    let name_bytes: &[u8] = if p.len() >= 48 {
+    let has_full = p.len() >= 44;
+    let name_bytes: &[u8] = if has_full {
         &p[6..38]
     } else if p.len() >= 35 {
         &p[3..35]
@@ -507,19 +506,22 @@ fn parse_mode_config_full(p: &[u8]) -> Option<Mode> {
         .position(|&b| b == 0)
         .unwrap_or(name_bytes.len());
     let name = String::from_utf8_lossy(&name_bytes[..end]).into_owned();
-    let configured = p.len() < 48 || p[4] != 0;
+    let configured = !has_full || p[4] != 0;
     let preset = PRESET_MODES.iter().any(|(i, _)| *i == idx);
     if !preset && !configured {
         return None;
     }
-    let icon = if p.len() >= 48 { p[2] } else { 0 };
-    let settings = if p.len() >= 48 {
+    let icon = if has_full { p[2] } else { 0 };
+    let settings = if has_full {
+        let has_spatial = p.len() >= 45 && p[44] != 0xff;
+        let has_wind = p.len() >= 47 && p[46] <= 1;
+        let has_anc = p.len() >= 48 && p[47] <= 1;
         Some(ModeSettings {
             cnc: p[42],
-            auto_cnc: p[43] != 0,
-            spatial: p[44],
-            wind_block: p[45] != 0,
-            anc_on: p[46] != 0,
+            auto_cnc: p[43] == 1,
+            spatial: if has_spatial { p[44] } else { 0 },
+            wind_block: has_wind && p[46] == 1,
+            anc_on: !has_anc || p[47] == 1,
         })
     } else {
         None
@@ -610,7 +612,12 @@ impl<T: Transport> BoseDevice<T> {
         Ok(out)
     }
     fn get(&mut self, addr: (u8, u8)) -> Result<Vec<u8>> {
-        let data = self.t.send_recv(&packet(addr, OP_GET, &[]), false)?;
+        self.get_with(addr, &[])
+    }
+    fn get_with(&mut self, addr: (u8, u8), req_payload: &[u8]) -> Result<Vec<u8>> {
+        let data = self
+            .t
+            .send_recv(&packet(addr, OP_GET, req_payload), false)?;
         let payload = self.check(&data, addr)?.payload;
         tracing::debug!(?addr, payload = %hex(&payload), "bmap get");
         Ok(payload)
@@ -733,6 +740,80 @@ impl<T: Transport> BoseDevice<T> {
         f(&mut s);
         self.setget(addr::AUDIO_SETTINGS, &s.build())?;
         Ok(())
+    }
+
+    fn update_mode_or_audio_settings(
+        &mut self,
+        mutability_bit: u8,
+        require_mutable: bool,
+        require_anc_on: bool,
+        field_label: &str,
+        f: impl FnOnce(&mut AudioSettings),
+    ) -> Result<()> {
+        if let Ok(Some(mode_idx)) = self.mode_idx() {
+            if let Ok(raw) = self.get_with(addr::MODE_CONFIG, &[mode_idx]) {
+                if raw.len() >= 44 {
+                    let mask = raw[41];
+                    let has_spatial = raw.len() >= 45 && raw[44] != 0xff;
+                    let has_wind = raw.len() >= 47 && raw[46] <= 1;
+                    let has_anc = raw.len() >= 48 && raw[47] <= 1;
+                    let anc_on = !has_anc || raw[47] == 1;
+                    let enforce_mutable =
+                        require_mutable && (mutability_bit != (1 << 4) || has_anc);
+                    if (mask & mutability_bit) == 0 {
+                        if enforce_mutable {
+                            bail!("{field_label} is not available in this mode");
+                        }
+                    } else {
+                        if require_anc_on && has_anc && !anc_on {
+                            bail!("turn on Noise cancelling to use {field_label}");
+                        }
+                        let mut s = AudioSettings {
+                            cnc: raw[42],
+                            auto_cnc: raw[43] == 1,
+                            spatial: if has_spatial { raw[44] } else { 0 },
+                            wind_block: has_wind && raw[46] == 1,
+                            anc_on,
+                        };
+                        f(&mut s);
+                        let mut payload = Vec::with_capacity(40);
+                        payload.push(mode_idx);
+                        payload.push(raw[1]);
+                        payload.push(raw[2]);
+                        let mut name_buf = [0u8; 32];
+                        let name_raw = &raw[6..38];
+                        let nul = name_raw
+                            .iter()
+                            .position(|&b| b == 0)
+                            .unwrap_or(name_raw.len());
+                        let name_slice = &name_raw[..nul];
+                        if name_slice.len() <= 31 {
+                            name_buf[..name_slice.len()].copy_from_slice(name_slice);
+                        } else {
+                            let text = String::from_utf8_lossy(name_slice);
+                            let mut len = 31.min(text.len());
+                            while len > 0 && !text.is_char_boundary(len) {
+                                len -= 1;
+                            }
+                            name_buf[..len].copy_from_slice(&text.as_bytes()[..len]);
+                        }
+                        payload.extend_from_slice(&name_buf);
+                        payload.push(s.cnc);
+                        payload.push(s.auto_cnc as u8);
+                        if has_spatial || has_wind || has_anc {
+                            payload.push(if has_spatial { s.spatial } else { 0 });
+                            payload.push(if has_wind { s.wind_block as u8 } else { 0 });
+                        }
+                        if has_anc {
+                            payload.push(s.anc_on as u8);
+                        }
+                        self.setget(addr::MODE_CONFIG, &payload)?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        self.update_audio_settings(f)
     }
     pub fn set_cnc(&mut self, level: u8) -> Result<()> {
         let (_, max) = self.cnc()?;
@@ -941,21 +1022,37 @@ impl<T: Transport> VendorControl for BoseDevice<T> {
                 }
                 "anc" => {
                     let on = audiodev::schema::parse_bool(value)?;
-                    self.update_audio_settings(|a| a.anc_on = on)
+                    self.update_mode_or_audio_settings(
+                        1 << 4,
+                        true,
+                        false,
+                        "Noise cancelling",
+                        |a| a.anc_on = on,
+                    )
                 }
                 "auto-cnc" => {
                     let on = audiodev::schema::parse_bool(value)?;
-                    self.update_audio_settings(|a| a.auto_cnc = on)
+                    self.update_mode_or_audio_settings(1 << 1, true, on, "ActiveSense", |a| {
+                        a.auto_cnc = on
+                    })
                 }
                 "wind-block" | "wind" => {
                     let on = audiodev::schema::parse_bool(value)?;
-                    self.update_audio_settings(|a| a.wind_block = on)
+                    self.update_mode_or_audio_settings(1 << 3, true, on, "Wind block", |a| {
+                        a.wind_block = on
+                    })
                 }
                 "spatial" => {
                     let s = super::spatial_value(value).with_context(|| {
                         format!("spatial takes off, room, or head; got '{value}'")
                     })?;
-                    self.update_audio_settings(|a| a.spatial = s)
+                    self.update_mode_or_audio_settings(
+                        1 << 2,
+                        false,
+                        false,
+                        "Immersive audio",
+                        |a| a.spatial = s,
+                    )
                 }
                 "sidetone" => {
                     let l = super::sidetone_value(value).with_context(|| {
@@ -971,9 +1068,21 @@ impl<T: Transport> VendorControl for BoseDevice<T> {
             },
             VendorCommand::SetMode(i) => self.set_mode(*i),
             VendorCommand::SetCnc(l) => self.set_cnc(*l),
-            VendorCommand::SetSpatial(s) => self.update_audio_settings(|a| a.spatial = *s),
-            VendorCommand::SetWind(b) => self.update_audio_settings(|a| a.wind_block = *b),
-            VendorCommand::SetAnc(b) => self.update_audio_settings(|a| a.anc_on = *b),
+            VendorCommand::SetSpatial(s) => {
+                self.update_mode_or_audio_settings(1 << 2, false, false, "Immersive audio", |a| {
+                    a.spatial = *s
+                })
+            }
+            VendorCommand::SetWind(b) => {
+                self.update_mode_or_audio_settings(1 << 3, true, *b, "Wind block", |a| {
+                    a.wind_block = *b
+                })
+            }
+            VendorCommand::SetAnc(b) => {
+                self.update_mode_or_audio_settings(1 << 4, true, false, "Noise cancelling", |a| {
+                    a.anc_on = *b
+                })
+            }
             VendorCommand::SetSidetone(l) => self.set_sidetone(*l),
             VendorCommand::SetMultipoint(b) => self.set_multipoint(*b),
             VendorCommand::SetAutoPause(b) => self.set_auto_pause(*b),
@@ -1226,5 +1335,46 @@ mod tests {
             &[0xff],
         )]));
         assert_eq!(dev.mode_idx().unwrap(), None);
+    }
+
+    #[test]
+    fn auto_cnc_updates_active_mode_config_slot() {
+        let mut aware = vec![1u8, 0x00, 0x02, 0, 1, 1];
+        aware.resize(38, 0);
+        aware.extend_from_slice(&[0, 0, 0, 0x1e, 10, 0, 0, 1, 0, 1]);
+        assert_eq!(aware.len(), 48);
+        let mut aware_on = aware.clone();
+        aware_on[43] = 1;
+        let mut dev = BoseDevice::new(Fake::new(vec![
+            reply(addr::CURRENT_MODE, OP_STATUS, &[1]),
+            reply(addr::MODE_CONFIG, OP_STATUS, &aware),
+            reply(addr::MODE_CONFIG, OP_STATUS, &aware_on),
+        ]));
+        use super::VendorControl;
+        dev.apply(&VendorCommand::Set {
+            key: "auto-cnc".into(),
+            value: "on".into(),
+        })
+        .unwrap();
+        assert_eq!(dev.t.sent.len(), 3);
+        assert_eq!(dev.t.sent[1], vec![31, 6, OP_GET, 1, 1]);
+        assert_eq!(dev.t.sent[2].len(), 4 + 40);
+        assert_eq!(&dev.t.sent[2][..4], &[31, 6, OP_SETGET, 40]);
+        assert_eq!(&dev.t.sent[2][4 + 35..4 + 40], &[10, 1, 0, 0, 1]);
+
+        // Quiet mode (mutability mask 0x1d: auto_cnc bit clear) rejects ActiveSense writes.
+        let mut quiet = aware.clone();
+        quiet[0] = 0;
+        quiet[41] = 0x1d;
+        let mut dev2 = BoseDevice::new(Fake::new(vec![
+            reply(addr::CURRENT_MODE, OP_STATUS, &[0]),
+            reply(addr::MODE_CONFIG, OP_STATUS, &quiet),
+        ]));
+        assert!(dev2
+            .apply(&VendorCommand::Set {
+                key: "auto-cnc".into(),
+                value: "on".into(),
+            })
+            .is_err());
     }
 }

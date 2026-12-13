@@ -13,7 +13,7 @@ use crate::schema::{
     ModeOverrides, OutgoingPacket, ProtocolId, ProtocolMatch, Setting, SettingKind, SettingValue,
 };
 use anyhow::{bail, Context, Result};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
 pub const VENDOR_ID: u16 = 0x009e;
@@ -358,16 +358,85 @@ pub fn parse_frames_stream(data: &[u8]) -> (Vec<Frame>, usize) {
     (out, pos)
 }
 
+/// Copy up to 31 valid UTF-8 bytes before the first NUL into a 32-byte NUL-terminated buffer.
+fn sanitize_mode_name(raw: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let slice = &raw[..end];
+    if slice.len() <= 31 {
+        out[..slice.len()].copy_from_slice(slice);
+        return out;
+    }
+    let text = String::from_utf8_lossy(slice);
+    let mut len = 31.min(text.len());
+    while len > 0 && !text.is_char_boundary(len) {
+        len -= 1;
+    }
+    out[..len].copy_from_slice(&text.as_bytes()[..len]);
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ModeSlotMeta {
+    prompt_bytes: [u8; 2],
+    raw_name: [u8; 32],
+    mutability_mask: u8,
+    has_spatial: bool,
+    has_wind_block: bool,
+    has_anc_toggle: bool,
+    overrides: ModeOverrides,
+}
+
+impl ModeSlotMeta {
+    const MUT_CNC: u8 = 1 << 0;
+    const MUT_AUTO_CNC: u8 = 1 << 1;
+    const MUT_SPATIAL: u8 = 1 << 2;
+    const MUT_WIND_BLOCK: u8 = 1 << 3;
+    const MUT_ANC_TOGGLE: u8 = 1 << 4;
+
+    fn is_mutable(&self, bit: u8) -> bool {
+        (self.mutability_mask & bit) != 0
+    }
+
+    fn build_setget_payload(&self, mode_idx: u8, s: &AudioSettings) -> Vec<u8> {
+        let mut out = Vec::with_capacity(40);
+        out.push(mode_idx);
+        out.extend_from_slice(&self.prompt_bytes);
+        out.extend_from_slice(&self.raw_name);
+        out.push(s.cnc);
+        out.push(s.auto_cnc as u8);
+        if self.has_spatial || self.has_wind_block || self.has_anc_toggle {
+            out.push(if self.has_spatial { s.spatial } else { 0 });
+            out.push(if self.has_wind_block {
+                s.wind_block as u8
+            } else {
+                0
+            });
+        }
+        if self.has_anc_toggle {
+            out.push(s.anc_on as u8);
+        }
+        out
+    }
+}
+
 pub fn parse_mode_config(p: &[u8]) -> Option<ListeningModeItem> {
-    parse_mode_config_full(p).filter(|m| m.preset || !m.name.is_empty())
+    parse_mode_config_with_meta(p)
+        .map(|(item, _)| item)
+        .filter(|m| m.preset || !m.name.is_empty())
 }
 
 fn parse_mode_config_full(p: &[u8]) -> Option<ListeningModeItem> {
+    parse_mode_config_with_meta(p).map(|(item, _)| item)
+}
+
+fn parse_mode_config_with_meta(p: &[u8]) -> Option<(ListeningModeItem, Option<ModeSlotMeta>)> {
     if p.len() < 6 {
         return None;
     }
     let idx = p[0];
-    let name_bytes: &[u8] = if p.len() >= 48 {
+    let has_full_layout = p.len() >= 44;
+    let name_bytes: &[u8] = if has_full_layout {
         &p[6..38]
     } else if p.len() >= 35 {
         &p[3..35]
@@ -379,23 +448,37 @@ fn parse_mode_config_full(p: &[u8]) -> Option<ListeningModeItem> {
         .position(|&b| b == 0)
         .unwrap_or(name_bytes.len());
     let raw_name = String::from_utf8_lossy(&name_bytes[..end]).into_owned();
-    let configured = p.len() < 48 || p[4] != 0;
+    let configured = !has_full_layout || p[4] != 0;
     let preset_entry = PRESET_MODES.iter().find(|(i, _, _)| *i == idx);
     let preset = preset_entry.is_some();
     if !preset && !configured {
         return None;
     }
-    let vendor_icon = if p.len() >= 48 { p[2] } else { 0 };
-    let overrides = if p.len() >= 48 {
-        Some(ModeOverrides {
+    let vendor_icon = if has_full_layout { p[2] } else { 0 };
+    let (overrides, meta) = if has_full_layout {
+        let has_spatial = p.len() >= 45 && p[44] != 0xff;
+        let has_wind_block = p.len() >= 47 && p[46] <= 1;
+        let has_anc_toggle = p.len() >= 48 && p[47] <= 1;
+        let ov = ModeOverrides {
             cnc: p[42],
-            auto_cnc: p[43] != 0,
-            spatial: p[44],
-            wind_block: p[45] != 0,
-            anc_on: p[46] != 0,
-        })
+            auto_cnc: p[43] == 1,
+            spatial: if has_spatial { p[44] } else { 0 },
+            wind_block: has_wind_block && p[46] == 1,
+            anc_on: !has_anc_toggle || p[47] == 1,
+        };
+        let name_buf = sanitize_mode_name(&p[6..38]);
+        let m = ModeSlotMeta {
+            prompt_bytes: [p[1], p[2]],
+            raw_name: name_buf,
+            mutability_mask: p[41],
+            has_spatial,
+            has_wind_block,
+            has_anc_toggle,
+            overrides: ov,
+        };
+        (Some(ov), Some(m))
     } else {
-        None
+        (None, None)
     };
     let (name, icon_kind) = match preset_entry {
         Some((_, n, icon)) => ((*n).to_string(), *icon),
@@ -409,14 +492,17 @@ fn parse_mode_config_full(p: &[u8]) -> Option<ListeningModeItem> {
             (raw_name, icon)
         }
     };
-    Some(ListeningModeItem {
-        id: idx,
-        name,
-        preset,
-        icon_kind,
-        vendor_icon,
-        overrides,
-    })
+    Some((
+        ListeningModeItem {
+            id: idx,
+            name,
+            preset,
+            icon_kind,
+            vendor_icon,
+            overrides,
+        },
+        meta,
+    ))
 }
 
 pub fn decode_frame(f: &Frame) -> Decoded {
@@ -536,24 +622,19 @@ pub fn decode_frame(f: &Frame) -> Decoded {
                         ),
                     ));
                 }
-                if p.len() >= 48 {
+                if p.len() >= 44 {
                     fields.push((
                         "flags",
                         format!("custom {} configured {} enabled {}", p[3], p[4], p[5]),
                     ));
-                    fields.push((
-                        "mask",
-                        format!(
-                            "{:#04x} (tentative: which settings the slot overrides)",
-                            p[41]
-                        ),
-                    ));
+                    fields.push(("mask", format!("{:#04x} (mutability bitmask)", p[41])));
+                    let reserved = p.get(45).map(|b| format!("{b:02x}")).unwrap_or_default();
+                    let extra = p.get(48..).map(hex_bytes).unwrap_or_default();
                     fields.push((
                         "tail",
-                        format!(
-                            "{} (unknown)",
-                            hex_bytes(&p[38..41]) + " .. " + &hex_bytes(&p[47..])
-                        ),
+                        format!("{} .. {} {}", hex_bytes(&p[38..41]), reserved, extra)
+                            .trim_end()
+                            .to_string(),
                     ));
                 }
             } else if let Some(i) = b(0) {
@@ -675,6 +756,7 @@ pub struct BoseBmapSession {
     mode_idx: Option<u8>,
     mode_custom: bool,
     modes: Vec<ListeningModeItem>,
+    mode_meta: BTreeMap<u8, ModeSlotMeta>,
     cnc: Option<u8>,
     cnc_max: u8,
     audio: Option<AudioSettings>,
@@ -687,6 +769,7 @@ pub struct BoseBmapSession {
     pending_tx: VecDeque<((u8, u8), OutgoingPacket)>,
     in_flight_addr: Option<(u8, u8)>,
     in_flight_since: Option<Instant>,
+    pending_audio_write: bool,
     ready: bool,
 }
 
@@ -709,6 +792,7 @@ impl BoseBmapSession {
             mode_idx: None,
             mode_custom: false,
             modes: Vec::new(),
+            mode_meta: BTreeMap::new(),
             cnc: None,
             cnc_max: 10,
             audio: None,
@@ -721,6 +805,7 @@ impl BoseBmapSession {
             pending_tx: VecDeque::new(),
             in_flight_addr: None,
             in_flight_since: None,
+            pending_audio_write: false,
             ready: false,
         }
     }
@@ -819,6 +904,7 @@ impl BoseBmapSession {
                 if let Some(a) = AudioSettings::parse(p) {
                     self.cnc = Some(a.cnc);
                     self.audio = Some(a);
+                    self.pending_audio_write = false;
                     self.ready = true;
                     true
                 } else {
@@ -831,16 +917,33 @@ impl BoseBmapSession {
                     self.mode_idx = None;
                     self.mode_custom = true;
                 } else {
+                    let mode_changed = self.mode_custom || self.mode_idx != Some(idx);
                     self.mode_idx = Some(idx);
                     self.mode_custom = false;
+                    if mode_changed {
+                        if let Some(slot_meta) = self.mode_meta.get(&idx).cloned() {
+                            self.apply_mode_overrides(&slot_meta);
+                        }
+                    }
                 }
                 self.ensure_preset_modes();
                 self.ready = true;
                 true
             }
             addr::MODE_CONFIG if f.op == OP_STATUS => {
-                if let Some(m) = parse_mode_config(p) {
-                    if let Some(existing) = self.modes.iter_mut().find(|x| x.id == m.id) {
+                if let Some((m, meta)) = parse_mode_config_with_meta(p) {
+                    if !m.preset && m.name.is_empty() {
+                        return false;
+                    }
+                    let id = m.id;
+                    if let Some(slot_meta) = meta {
+                        if !self.mode_custom && self.mode_idx == Some(id) {
+                            self.apply_mode_overrides(&slot_meta);
+                            self.pending_audio_write = false;
+                        }
+                        self.mode_meta.insert(id, slot_meta);
+                    }
+                    if let Some(existing) = self.modes.iter_mut().find(|x| x.id == id) {
                         *existing = m;
                     } else {
                         self.modes.push(m);
@@ -889,16 +992,79 @@ impl BoseBmapSession {
         }
     }
 
+    fn apply_mode_overrides(&mut self, slot_meta: &ModeSlotMeta) {
+        let ov = slot_meta.overrides;
+        self.cnc = Some(ov.cnc);
+        let mut next = self.audio.unwrap_or(AudioSettings {
+            cnc: ov.cnc,
+            auto_cnc: ov.auto_cnc,
+            spatial: ov.spatial,
+            wind_block: ov.wind_block,
+            anc_on: ov.anc_on,
+        });
+        next.cnc = ov.cnc;
+        next.auto_cnc = ov.auto_cnc;
+        if slot_meta.has_spatial {
+            next.spatial = ov.spatial;
+        }
+        if slot_meta.has_wind_block {
+            next.wind_block = ov.wind_block;
+        }
+        if slot_meta.has_anc_toggle {
+            next.anc_on = ov.anc_on;
+        }
+        self.audio = Some(next);
+    }
+
+    fn active_mode_meta(&self) -> Option<(u8, &ModeSlotMeta)> {
+        if self.mode_custom {
+            return None;
+        }
+        let id = self.mode_idx?;
+        self.mode_meta.get(&id).map(|m| (id, m))
+    }
+
+    fn has_anc_toggle_device(&self) -> bool {
+        self.mode_meta.values().any(|m| m.has_anc_toggle)
+    }
+
     fn build_audio_update(
         &mut self,
+        mutability_bit: u8,
+        require_mutable: bool,
+        field_label: &str,
         f: impl FnOnce(&mut AudioSettings),
     ) -> Result<Vec<OutgoingPacket>> {
         let Some(mut s) = self.audio else {
             bail!("audio settings not received from headset yet");
         };
+        let active = self.active_mode_meta().map(|(id, m)| (id, m.clone()));
+        if let Some((mode_id, meta)) = active {
+            if meta.is_mutable(mutability_bit) {
+                f(&mut s);
+                self.audio = Some(s);
+                self.cnc = Some(s.cnc);
+                self.pending_audio_write = true;
+                return Ok(vec![
+                    OutgoingPacket::rfcomm(
+                        packet(
+                            addr::MODE_CONFIG,
+                            OP_SETGET,
+                            &meta.build_setget_payload(mode_id, &s),
+                        ),
+                        false,
+                    ),
+                    OutgoingPacket::rfcomm(packet(addr::AUDIO_SETTINGS, OP_GET, &[]), false),
+                ]);
+            }
+            if require_mutable {
+                bail!("{field_label} is not available in this mode");
+            }
+        }
         f(&mut s);
         self.audio = Some(s);
         self.cnc = Some(s.cnc);
+        self.pending_audio_write = true;
         Ok(vec![OutgoingPacket::rfcomm(
             packet(addr::AUDIO_SETTINGS, OP_SETGET, &s.build()),
             false,
@@ -934,6 +1100,27 @@ impl BoseBmapSession {
             });
         }
         if let Some(a) = self.audio {
+            let active_meta = self.active_mode_meta().map(|(_, m)| m);
+            let anc_toggle_supported = self.has_anc_toggle_device();
+            let anc_blocked = active_meta
+                .filter(|m| m.has_anc_toggle && !m.is_mutable(ModeSlotMeta::MUT_ANC_TOGGLE))
+                .map(|_| "Noise cancelling cannot be turned off in this mode.".to_string());
+            let auto_cnc_blocked =
+                if active_meta.is_some_and(|m| !m.is_mutable(ModeSlotMeta::MUT_AUTO_CNC)) {
+                    Some("ActiveSense is only available in Aware mode.".to_string())
+                } else if anc_toggle_supported && !a.anc_on {
+                    Some("Turn on Noise cancelling to use ActiveSense.".to_string())
+                } else {
+                    None
+                };
+            let wind_blocked =
+                if active_meta.is_some_and(|m| !m.is_mutable(ModeSlotMeta::MUT_WIND_BLOCK)) {
+                    Some("Wind block is not available in this mode.".to_string())
+                } else if anc_toggle_supported && !a.anc_on {
+                    Some("Turn on Noise cancelling to use Wind block.".to_string())
+                } else {
+                    None
+                };
             out.push(Setting {
                 key: "anc".into(),
                 label: "Noise cancelling".into(),
@@ -941,8 +1128,8 @@ impl BoseBmapSession {
                 group: "Noise control".into(),
                 kind: SettingKind::Toggle,
                 value: SettingValue::Bool(a.anc_on),
-                writable: true,
-                blocked_reason: None,
+                writable: anc_blocked.is_none(),
+                blocked_reason: anc_blocked,
                 echoed: true,
                 needs_worn: false,
             });
@@ -955,8 +1142,8 @@ impl BoseBmapSession {
                 group: "Noise control".into(),
                 kind: SettingKind::Toggle,
                 value: SettingValue::Bool(a.auto_cnc),
-                writable: true,
-                blocked_reason: None,
+                writable: auto_cnc_blocked.is_none(),
+                blocked_reason: auto_cnc_blocked,
                 echoed: true,
                 needs_worn: false,
             });
@@ -967,8 +1154,8 @@ impl BoseBmapSession {
                 group: "Noise control".into(),
                 kind: SettingKind::Toggle,
                 value: SettingValue::Bool(a.wind_block),
-                writable: true,
-                blocked_reason: None,
+                writable: wind_blocked.is_none(),
+                blocked_reason: wind_blocked,
                 echoed: true,
                 needs_worn: false,
             });
@@ -1177,6 +1364,7 @@ impl ProtocolSession for BoseBmapSession {
         let mut decoded = Vec::new();
         let mut last_error = None;
         let mut matched_in_flight = false;
+        let mut need_audio_resync = false;
         for f in &frames {
             let line = render_frame(f);
             if self.dump.len() >= 256 {
@@ -1200,6 +1388,12 @@ impl ProtocolSession for BoseBmapSession {
                         f.func,
                         error_name(code)
                     ));
+                    if matches!(f.addr(), addr::AUDIO_SETTINGS | addr::MODE_CONFIG)
+                        && self.pending_audio_write
+                    {
+                        self.pending_audio_write = false;
+                        need_audio_resync = true;
+                    }
                 }
             } else if self.absorb(f) {
                 changed = true;
@@ -1212,11 +1406,23 @@ impl ProtocolSession for BoseBmapSession {
         {
             matched_in_flight = true;
         }
-        let outgoing = if matched_in_flight {
+        let mut outgoing = if matched_in_flight {
             self.advance_after_reply()
         } else {
             Vec::new()
         };
+        if need_audio_resync {
+            outgoing.extend(self.enqueue_probes(vec![
+                (
+                    addr::CURRENT_MODE,
+                    OutgoingPacket::simple(packet(addr::CURRENT_MODE, OP_GET, &[])),
+                ),
+                (
+                    addr::AUDIO_SETTINGS,
+                    OutgoingPacket::simple(packet(addr::AUDIO_SETTINGS, OP_GET, &[])),
+                ),
+            ]));
+        }
         FeedOutcome {
             state_changed: changed,
             outgoing,
@@ -1288,8 +1494,8 @@ impl ProtocolSession for BoseBmapSession {
                 self.mode_custom = false;
                 Ok(vec![
                     OutgoingPacket::rfcomm(packet(addr::CURRENT_MODE, OP_START, &[*id, 0]), false),
-                    OutgoingPacket::rfcomm(packet(addr::AUDIO_SETTINGS, OP_GET, &[]), false),
                     OutgoingPacket::rfcomm(packet(addr::CURRENT_MODE, OP_GET, &[]), false),
+                    OutgoingPacket::rfcomm(packet(addr::AUDIO_SETTINGS, OP_GET, &[]), false),
                 ])
             }
             DeviceCommand::SetCnc { raw_level } => {
@@ -1297,22 +1503,48 @@ impl ProtocolSession for BoseBmapSession {
                     bail!("noise cancelling level must be 0..={}", self.cnc_max);
                 }
                 let raw = *raw_level;
-                self.build_audio_update(|a| a.cnc = raw)
+                self.build_audio_update(
+                    ModeSlotMeta::MUT_CNC,
+                    false,
+                    "Noise cancelling level",
+                    |a| a.cnc = raw,
+                )
             }
             DeviceCommand::SetAnc { enabled } => {
                 let on = *enabled;
-                self.build_audio_update(|a| a.anc_on = on)
+                let require_mutable = self
+                    .active_mode_meta()
+                    .is_some_and(|(_, m)| m.has_anc_toggle);
+                self.build_audio_update(
+                    ModeSlotMeta::MUT_ANC_TOGGLE,
+                    require_mutable,
+                    "Noise cancelling",
+                    |a| a.anc_on = on,
+                )
             }
             DeviceCommand::SetSpatial { level } => {
                 if *level > 2 {
                     bail!("spatial level must be 0 (off), 1 (room), or 2 (head)");
                 }
                 let s = *level;
-                self.build_audio_update(|a| a.spatial = s)
+                self.build_audio_update(ModeSlotMeta::MUT_SPATIAL, false, "Immersive audio", |a| {
+                    a.spatial = s
+                })
             }
             DeviceCommand::SetWindBlock { enabled } => {
                 let on = *enabled;
-                self.build_audio_update(|a| a.wind_block = on)
+                if self
+                    .active_mode_meta()
+                    .is_some_and(|(_, m)| !m.is_mutable(ModeSlotMeta::MUT_WIND_BLOCK))
+                {
+                    bail!("Wind block is not available in this mode");
+                }
+                if on && self.has_anc_toggle_device() && self.audio.is_some_and(|a| !a.anc_on) {
+                    bail!("turn on Noise cancelling to use Wind block");
+                }
+                self.build_audio_update(ModeSlotMeta::MUT_WIND_BLOCK, true, "Wind block", |a| {
+                    a.wind_block = on
+                })
             }
             DeviceCommand::SetSidetone { level } => {
                 if *level > 3 {
@@ -1407,7 +1639,18 @@ impl ProtocolSession for BoseBmapSession {
                 }),
                 "auto-cnc" => {
                     let on = parse_bool(value)?;
-                    self.build_audio_update(|a| a.auto_cnc = on)
+                    if self
+                        .active_mode_meta()
+                        .is_some_and(|(_, m)| !m.is_mutable(ModeSlotMeta::MUT_AUTO_CNC))
+                    {
+                        bail!("ActiveSense is not available in this mode");
+                    }
+                    if on && self.has_anc_toggle_device() && self.audio.is_some_and(|a| !a.anc_on) {
+                        bail!("turn on Noise cancelling to use ActiveSense");
+                    }
+                    self.build_audio_update(ModeSlotMeta::MUT_AUTO_CNC, true, "ActiveSense", |a| {
+                        a.auto_cnc = on
+                    })
                 }
                 "wind-block" | "wind" => self.build_command(&DeviceCommand::SetWindBlock {
                     enabled: parse_bool(value)?,
@@ -1598,5 +1841,221 @@ mod tests {
             res_out.outgoing[0].bytes,
             packet(addr::BATTERY, OP_GET, &[])
         );
+    }
+
+    fn make_mode_config_48(
+        idx: u8,
+        prompt: [u8; 2],
+        name: &str,
+        mutability_mask: u8,
+        reserved_45: u8,
+        s: AudioSettings,
+    ) -> Vec<u8> {
+        let mut p = vec![idx, prompt[0], prompt[1], 0, 1, 1];
+        let mut name_buf = [0u8; 32];
+        let nb = name.as_bytes();
+        let copy_len = nb.len().min(31);
+        name_buf[..copy_len].copy_from_slice(&nb[..copy_len]);
+        p.extend_from_slice(&name_buf);
+        p.extend_from_slice(&[
+            0,
+            0,
+            0,
+            mutability_mask,
+            s.cnc,
+            s.auto_cnc as u8,
+            s.spatial,
+            reserved_45,
+            s.wind_block as u8,
+            s.anc_on as u8,
+        ]);
+        assert_eq!(p.len(), 48);
+        p
+    }
+
+    #[test]
+    fn mode_config_parses_wind_and_anc_at_bytes_46_and_47_and_writes_activesense_via_mode_config() {
+        let desc = DeviceDescriptor {
+            name: "Bose QC Ultra".into(),
+            vendor_id: Some(VENDOR_ID),
+            product_id: Some(0x4082),
+            service_uuids: vec![SPP_UUID.into()],
+            ..Default::default()
+        };
+        let mut s = BoseBmapSession::new(&desc);
+        // Aware mode (slot 1): cnc=10, auto_cnc=false, spatial=0, reserved_45=1, wind_block=false, anc_on=true
+        // mutability_mask 0x1e = auto_cnc | spatial | wind_block | anc_toggle (cnc immutable)
+        let aware = make_mode_config_48(
+            1,
+            [0x00, 0x02],
+            "",
+            0x1e,
+            1,
+            AudioSettings {
+                cnc: 10,
+                auto_cnc: false,
+                spatial: 0,
+                wind_block: false,
+                anc_on: true,
+            },
+        );
+        // Quiet mode (slot 0): auto_cnc NOT mutable (0x1d = cnc | spatial | wind_block | anc_toggle)
+        let quiet = make_mode_config_48(
+            0,
+            [0x00, 0x01],
+            "",
+            0x1d,
+            1,
+            AudioSettings {
+                cnc: 0,
+                auto_cnc: false,
+                spatial: 0,
+                wind_block: true,
+                anc_on: true,
+            },
+        );
+
+        let mut wire = Vec::new();
+        wire.extend(packet(addr::CURRENT_MODE, OP_STATUS, &[1]));
+        wire.extend(packet(addr::AUDIO_SETTINGS, OP_STATUS, &[10, 0, 0, 0, 1]));
+        wire.extend(packet(addr::MODE_CONFIG, OP_STATUS, &quiet));
+        wire.extend(packet(addr::MODE_CONFIG, OP_STATUS, &aware));
+        s.feed_bytes(&wire);
+
+        let st = s.state();
+        let aware_item = st.modes.iter().find(|m| m.id == 1).unwrap();
+        let ov = aware_item.overrides.unwrap();
+        // Byte 45 = 1 must NOT be mistaken for wind_block; byte 46 = 0 is wind_block and byte 47 = 1 is anc_on.
+        assert!(!ov.wind_block);
+        assert!(ov.anc_on);
+        assert!(st.setting("auto-cnc").unwrap().writable);
+
+        // Toggling ActiveSense ON in Aware mode must emit [31, 6] OP_SETGET (40-byte payload) + [31, 10] OP_GET.
+        let pkts = s
+            .build_command(&DeviceCommand::SetSetting {
+                key: "auto-cnc".into(),
+                value: "on".into(),
+            })
+            .unwrap();
+        assert_eq!(pkts.len(), 2);
+        let expected_payload = {
+            let mut v = vec![1u8, 0x00, 0x02];
+            v.resize(35, 0);
+            v.extend_from_slice(&[10, 1, 0, 0, 1]);
+            v
+        };
+        assert_eq!(expected_payload.len(), 40);
+        assert_eq!(
+            pkts[0].bytes,
+            packet(addr::MODE_CONFIG, OP_SETGET, &expected_payload)
+        );
+        assert_eq!(pkts[1].bytes, packet(addr::AUDIO_SETTINGS, OP_GET, &[]));
+
+        // Headset confirms via [31, 6] OP_STATUS with auto_cnc=true and wind_block=false.
+        let aware_on = make_mode_config_48(
+            1,
+            [0x00, 0x02],
+            "",
+            0x1e,
+            1,
+            AudioSettings {
+                cnc: 10,
+                auto_cnc: true,
+                spatial: 0,
+                wind_block: false,
+                anc_on: true,
+            },
+        );
+        let out = s.feed_bytes(&packet(addr::MODE_CONFIG, OP_STATUS, &aware_on));
+        assert!(out.state_changed);
+        assert_eq!(s.state().auto_cnc, Some(true));
+
+        // Switching to Quiet mode marks ActiveSense non-writable and rejects direct writes.
+        s.feed_bytes(&packet(addr::CURRENT_MODE, OP_STATUS, &[0]));
+        let quiet_st = s.state();
+        let auto_setting = quiet_st.setting("auto-cnc").unwrap();
+        assert!(!auto_setting.writable);
+        assert!(auto_setting.blocked_reason.is_some());
+        assert!(s
+            .build_command(&DeviceCommand::SetSetting {
+                key: "auto-cnc".into(),
+                value: "on".into(),
+            })
+            .is_err());
+
+        // OP_ERROR on MODE_CONFIG only triggers resync after a write, and a second OP_ERROR does not loop.
+        let _ = s
+            .build_command(&DeviceCommand::SetWindBlock { enabled: false })
+            .unwrap();
+        let err_out = s.feed_bytes(&packet(addr::MODE_CONFIG, OP_ERROR, &[6]));
+        assert!(err_out.error.as_deref().unwrap().contains("InvalidData"));
+        assert_eq!(
+            err_out.outgoing[0].bytes,
+            packet(addr::CURRENT_MODE, OP_GET, &[])
+        );
+        let next_resync = s.feed_bytes(&packet(addr::CURRENT_MODE, OP_STATUS, &[0]));
+        assert_eq!(
+            next_resync.outgoing[0].bytes,
+            packet(addr::AUDIO_SETTINGS, OP_GET, &[])
+        );
+        // Error on the resync AUDIO_SETTINGS GET must NOT trigger another resync loop.
+        let loop_err = s.feed_bytes(&packet(addr::AUDIO_SETTINGS, OP_ERROR, &[6]));
+        assert!(loop_err.outgoing.is_empty());
+
+        // Turning ANC off blocks ActiveSense and Wind Block in both saved and custom modes.
+        s.feed_bytes(&packet(addr::CURRENT_MODE, OP_STATUS, &[1]));
+        let _ = s
+            .build_command(&DeviceCommand::SetAnc { enabled: false })
+            .unwrap();
+        let anc_off_st = s.state();
+        assert!(!anc_off_st.setting("auto-cnc").unwrap().writable);
+        assert!(!anc_off_st.setting("wind-block").unwrap().writable);
+        assert!(s
+            .build_command(&DeviceCommand::SetSetting {
+                key: "auto-cnc".into(),
+                value: "on".into(),
+            })
+            .is_err());
+        s.feed_bytes(&packet(addr::CURRENT_MODE, OP_STATUS, &[0xff]));
+        assert!(!s.state().setting("auto-cnc").unwrap().writable);
+
+        // UTF-8 mode name truncation preserves valid UTF-8 boundary and NUL termination.
+        let multi = format!("{}{}", "a".repeat(30), "é");
+        assert_eq!(multi.len(), 32);
+        let buf = sanitize_mode_name(multi.as_bytes());
+        assert_eq!(buf[30], 0);
+        assert_eq!(buf[31], 0);
+        assert_eq!(std::str::from_utf8(&buf[..30]).unwrap(), "a".repeat(30));
+
+        // Anc-toggle-only MODE_CONFIG payload width is 40 (never malformed 38 bytes).
+        let anc_only_meta = ModeSlotMeta {
+            prompt_bytes: [0, 2],
+            raw_name: [0; 32],
+            mutability_mask: 0x1f,
+            has_spatial: false,
+            has_wind_block: false,
+            has_anc_toggle: true,
+            overrides: ModeOverrides {
+                cnc: 10,
+                auto_cnc: false,
+                spatial: 0,
+                wind_block: false,
+                anc_on: true,
+            },
+        };
+        let p40 = anc_only_meta.build_setget_payload(
+            1,
+            &AudioSettings {
+                cnc: 10,
+                auto_cnc: true,
+                spatial: 0,
+                wind_block: false,
+                anc_on: true,
+            },
+        );
+        assert_eq!(p40.len(), 40);
+        assert_eq!(p40[37], 0);
+        assert_eq!(p40[38], 0);
+        assert_eq!(p40[39], 1);
     }
 }

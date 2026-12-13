@@ -149,6 +149,15 @@ enum Cmd {
         mid: i8,
         treble: i8,
     },
+    /// Set a single equalizer band by id (e.g. bass, mid, treble, or 0..9 for 10-band DACs).
+    EqBand {
+        device: String,
+        band: String,
+        #[arg(allow_hyphen_values = true)]
+        db: f32,
+    },
+    /// Print Markdown documentation for all supported audio device protocols.
+    Protocols,
 }
 
 #[derive(Subcommand)]
@@ -707,6 +716,20 @@ async fn async_main(cli: Cli) -> Result<()> {
             })
             .await?;
             println!("EQ bass {bass:+} mid {mid:+} treble {treble:+}");
+        }
+        Cmd::EqBand { device, band, db } => {
+            let b = band.clone();
+            with_vendor(&device, move |s| {
+                s.apply(&vendor::VendorCommand::SetEqBand {
+                    band_id: b,
+                    value_db: db,
+                })
+            })
+            .await?;
+            println!("EQ {band} {db:+.1} dB");
+        }
+        Cmd::Protocols => {
+            print!("{}", audiodev::all_protocols_markdown());
         }
     }
     Ok(())

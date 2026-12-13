@@ -25,9 +25,11 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// Bluetooth SIG company id of Apple, as the DeviceID record shows it.
+#[allow(dead_code)]
 pub const VENDOR_ID: u16 = 0x004C;
 /// Service UUIDs AAP devices advertise (the first on every AirPods model
 /// seen so far, the second alongside it on newer ones).
+#[allow(dead_code)]
 pub const UUIDS: [&str; 2] = [
     "74ec2172-0bad-4d01-8f77-997b2be0722a",
     "4715650b-5e9d-4ac2-b898-a4fc0aa5df78",
@@ -1057,6 +1059,7 @@ impl<T: Transport> VendorControl for AapDevice<T> {
             multipoint: None,
             auto_pause: self.values.get(&0x0a).map(|v| v[0] == 1),
             eq: Vec::new(),
+            eq_bands: Vec::new(),
             parts: self.parts.clone(),
             settings: self.settings(),
         })

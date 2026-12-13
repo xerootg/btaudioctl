@@ -16,7 +16,9 @@ use super::{Mode, ModeSettings, VendorCommand, VendorControl, VendorKind, Vendor
 use anyhow::{anyhow, bail, Context, Result};
 use std::time::Duration;
 
+#[allow(dead_code)]
 pub const VENDOR_ID: u16 = 0x009e;
+#[allow(dead_code)]
 pub const BMAP_UUID: &str = "00000000-deca-fade-deca-deafdecacaff";
 /// Channels to try, in order. Wolverine answers on 2; older models on 8/9.
 pub const CHANNELS: [u8; 3] = [2, 8, 9];
@@ -780,6 +782,126 @@ impl<T: Transport> VendorControl for BoseDevice<T> {
         let modes = self.modes().unwrap_or_default();
         let (cnc, cnc_max) = self.cnc().unwrap_or((0, 10));
         let audio = self.audio_settings().ok();
+        let eq = self.eq().unwrap_or_default();
+        let eq_bands: Vec<audiodev::schema::EqBand> = eq
+            .iter()
+            .enumerate()
+            .map(|(i, (name, val))| audiodev::schema::EqBand {
+                id: name.clone(),
+                label: name.clone(),
+                freq_hz: match i {
+                    0 => Some(100),
+                    1 => Some(1000),
+                    2 => Some(8000),
+                    _ => None,
+                },
+                min_db: -10.0,
+                max_db: 10.0,
+                step_db: 1.0,
+                value_db: f32::from(*val),
+            })
+            .collect();
+        let mut settings = Vec::new();
+        let anc_val = audio.map(|a| a.cnc).unwrap_or(cnc);
+        settings.push(super::Setting {
+            key: "anc-level".into(),
+            label: "Noise cancelling level".into(),
+            group: "Noise control".into(),
+            kind: super::SettingKind::Range {
+                min: 0,
+                max: i64::from(cnc_max),
+            },
+            value: super::SettingValue::Int(i64::from(cnc_max.saturating_sub(anc_val))),
+            writable: true,
+            note: None,
+        });
+        if let Some(a) = audio {
+            settings.push(super::Setting {
+                key: "anc".into(),
+                label: "Noise cancelling".into(),
+                group: "Noise control".into(),
+                kind: super::SettingKind::Toggle,
+                value: super::SettingValue::Bool(a.anc_on),
+                writable: true,
+                note: None,
+            });
+            settings.push(super::Setting {
+                key: "auto-cnc".into(),
+                label: "ActiveSense".into(),
+                group: "Noise control".into(),
+                kind: super::SettingKind::Toggle,
+                value: super::SettingValue::Bool(a.auto_cnc),
+                writable: true,
+                note: None,
+            });
+            settings.push(super::Setting {
+                key: "wind-block".into(),
+                label: "Wind block".into(),
+                group: "Noise control".into(),
+                kind: super::SettingKind::Toggle,
+                value: super::SettingValue::Bool(a.wind_block),
+                writable: true,
+                note: None,
+            });
+            settings.push(super::Setting {
+                key: "spatial".into(),
+                label: "Immersive audio".into(),
+                group: "Sound".into(),
+                kind: super::SettingKind::Choice {
+                    options: vec![
+                        super::Choice::new("off", "Off"),
+                        super::Choice::new("room", "Still (Room)"),
+                        super::Choice::new("head", "Motion (Head)"),
+                    ],
+                },
+                value: super::SettingValue::Text(super::spatial_name(a.spatial).into()),
+                writable: true,
+                note: None,
+            });
+        }
+        let sidetone = self.sidetone().ok();
+        if let Some(st) = sidetone {
+            settings.push(super::Setting {
+                key: "sidetone".into(),
+                label: "Sidetone".into(),
+                group: "Calls".into(),
+                kind: super::SettingKind::Choice {
+                    options: vec![
+                        super::Choice::new("off", "Off"),
+                        super::Choice::new("low", "Low"),
+                        super::Choice::new("medium", "Medium"),
+                        super::Choice::new("high", "High"),
+                    ],
+                },
+                value: super::SettingValue::Text(super::sidetone_name(st).into()),
+                writable: true,
+                note: None,
+            });
+        }
+        let multipoint = self.multipoint().ok();
+        if let Some(mp) = multipoint {
+            settings.push(super::Setting {
+                key: "multipoint".into(),
+                label: "Multipoint".into(),
+                group: "Connection".into(),
+                kind: super::SettingKind::Toggle,
+                value: super::SettingValue::Bool(mp),
+                writable: true,
+                note: None,
+            });
+        }
+        let auto_pause = self.auto_pause().ok();
+        if let Some(ap) = auto_pause {
+            settings.push(super::Setting {
+                key: "auto-pause".into(),
+                label: "On-head auto-pause".into(),
+                group: "Controls".into(),
+                kind: super::SettingKind::Toggle,
+                value: super::SettingValue::Bool(ap),
+                writable: true,
+                note: None,
+            });
+        }
         Ok(VendorStatus {
             product: self.product_name().unwrap_or_default(),
             firmware: self.firmware().unwrap_or_default(),
@@ -787,33 +909,92 @@ impl<T: Transport> VendorControl for BoseDevice<T> {
             mode_idx,
             mode_custom,
             modes,
-            cnc: Some(audio.map(|a| a.cnc).unwrap_or(cnc)),
+            cnc: Some(anc_val),
             cnc_max,
             auto_cnc: audio.map(|a| a.auto_cnc),
             spatial: audio.map(|a| a.spatial),
             wind_block: audio.map(|a| a.wind_block),
             anc_on: audio.map(|a| a.anc_on),
-            sidetone: self.sidetone().ok(),
-            multipoint: self.multipoint().ok(),
-            auto_pause: self.auto_pause().ok(),
-            eq: self.eq().unwrap_or_default(),
+            sidetone,
+            multipoint,
+            auto_pause,
+            eq,
+            eq_bands,
             parts: Vec::new(),
-            settings: Vec::new(),
+            settings,
         })
     }
 
     fn apply(&mut self, cmd: &VendorCommand) -> Result<()> {
-        match *cmd {
-            VendorCommand::Set { ref key, .. } => bail!("Bose headsets have no setting '{key}'"),
-            VendorCommand::SetMode(i) => self.set_mode(i),
-            VendorCommand::SetCnc(l) => self.set_cnc(l),
-            VendorCommand::SetSpatial(s) => self.update_audio_settings(|a| a.spatial = s),
-            VendorCommand::SetWind(b) => self.update_audio_settings(|a| a.wind_block = b),
-            VendorCommand::SetAnc(b) => self.update_audio_settings(|a| a.anc_on = b),
-            VendorCommand::SetSidetone(l) => self.set_sidetone(l),
-            VendorCommand::SetMultipoint(b) => self.set_multipoint(b),
-            VendorCommand::SetAutoPause(b) => self.set_auto_pause(b),
-            VendorCommand::SetEq { bass, mid, treble } => self.set_eq(bass, mid, treble),
+        match cmd {
+            VendorCommand::Set { key, value } => match key.as_str() {
+                "anc-level" => {
+                    let (_, max) = self.cnc()?;
+                    let strength: u8 = value
+                        .trim()
+                        .parse()
+                        .with_context(|| format!("anc-level takes 0..={max}, got '{value}'"))?;
+                    if strength > max {
+                        bail!("anc-level takes 0..={max}, got '{value}'");
+                    }
+                    self.set_cnc(max - strength)
+                }
+                "anc" => {
+                    let on = audiodev::schema::parse_bool(value)?;
+                    self.update_audio_settings(|a| a.anc_on = on)
+                }
+                "auto-cnc" => {
+                    let on = audiodev::schema::parse_bool(value)?;
+                    self.update_audio_settings(|a| a.auto_cnc = on)
+                }
+                "wind-block" | "wind" => {
+                    let on = audiodev::schema::parse_bool(value)?;
+                    self.update_audio_settings(|a| a.wind_block = on)
+                }
+                "spatial" => {
+                    let s = super::spatial_value(value).with_context(|| {
+                        format!("spatial takes off, room, or head; got '{value}'")
+                    })?;
+                    self.update_audio_settings(|a| a.spatial = s)
+                }
+                "sidetone" => {
+                    let l = super::sidetone_value(value).with_context(|| {
+                        format!("sidetone takes off, low, medium, or high; got '{value}'")
+                    })?;
+                    self.set_sidetone(l)
+                }
+                "multipoint" => self.set_multipoint(audiodev::schema::parse_bool(value)?),
+                "auto-pause" | "autopause" => {
+                    self.set_auto_pause(audiodev::schema::parse_bool(value)?)
+                }
+                _ => bail!("Bose headsets have no setting '{key}'"),
+            },
+            VendorCommand::SetMode(i) => self.set_mode(*i),
+            VendorCommand::SetCnc(l) => self.set_cnc(*l),
+            VendorCommand::SetSpatial(s) => self.update_audio_settings(|a| a.spatial = *s),
+            VendorCommand::SetWind(b) => self.update_audio_settings(|a| a.wind_block = *b),
+            VendorCommand::SetAnc(b) => self.update_audio_settings(|a| a.anc_on = *b),
+            VendorCommand::SetSidetone(l) => self.set_sidetone(*l),
+            VendorCommand::SetMultipoint(b) => self.set_multipoint(*b),
+            VendorCommand::SetAutoPause(b) => self.set_auto_pause(*b),
+            VendorCommand::SetEq { bass, mid, treble } => self.set_eq(*bass, *mid, *treble),
+            VendorCommand::SetEqBand { band_id, value_db } => {
+                if !value_db.is_finite() {
+                    bail!("EQ value must be finite");
+                }
+                let band_num: u8 = match band_id.to_ascii_lowercase().as_str() {
+                    "bass" | "0" => 0,
+                    "mid" | "1" => 1,
+                    "treble" | "2" => 2,
+                    other => bail!("unknown Bose EQ band '{other}'"),
+                };
+                let v = value_db.round() as i32;
+                if !(-10..=10).contains(&v) {
+                    bail!("EQ values must be within -10..=10");
+                }
+                self.setget(addr::EQ, &[(v as i8) as u8, band_num])?;
+                Ok(())
+            }
         }
     }
 }

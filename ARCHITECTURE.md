@@ -48,37 +48,49 @@ Parsing is isolated in `pw::parse`, so a native backend is a drop-in.
   `api.bluez5.codec` as `aptx_adaptive_hq` / `aptx_adaptive_ll` on the same
   endpoint, hence `model::same_codec_family`.
 
+## Shared protocol library (`crates/audiodev` & `crates/audiodev-uniffi`)
+
+Protocol framing, state machines, model tables, multi-band EQ descriptors, and
+self-describing `Setting` schemas live in the sans-IO `audiodev` crate with no
+Linux or Android dependencies. `btaudioctl` plugs in Linux AF_BLUETOOTH
+RFCOMM/L2CAP sockets; Android (`gemstone`) loads `audiodev-uniffi` via UniFFI
+Kotlin bindings (`scripts/build-android-uniffi.sh`) and plugs in Android
+`BluetoothSocket` / USB host discovery. `btaudioctl protocols` renders the
+protocol catalog as Markdown directly from the same definitions (`docs/protocols.md`).
+
 ## Vendor adapters
 
-`vendor::detect` picks an adapter from the BlueZ record (vendor id in the
-modalias plus a service UUID). `vendor::open` returns a `Box<dyn VendorControl>`
-with blocking `status()` / `apply(&VendorCommand)`; callers run it under
-`spawn_blocking`. The tray keeps one session per device open and re-reads
-settings every 30 s or right after a command.
+`vendor::detect` delegates to `audiodev::detect_vendor` over the BlueZ record
+(vendor/product id, service UUIDs, and device name). `vendor::open` returns a
+`Box<dyn VendorControl>` with blocking `status()` / `apply(&VendorCommand)`;
+callers run it under `spawn_blocking`. The tray keeps one session per device
+open and re-reads settings every 30 s or right after a command.
 
-- **Bose BMAP** (`vendor/bose.rs`): RFCOMM channel 2 (8/9 probed), 4-byte
-  header `[fblock, func, op, len]`. GET/SETGET/START need no auth; SET does
-  and is never used. Addresses and payload layouts come from bosectl and are
-  only verified for the QC Ultra 2 family (0x4082/0x4083); other Bose product
-  ids are refused with a clear message. The headset refuses a fresh RFCOMM
-  connect for ~1 s after the previous one closed, hence the retry loop.
-- **Sennheiser GAIA v3** (next): RFCOMM, Qualcomm GAIA framing, see
-  seg6/momentum. MOMENTUM 3 (2019) is older and needs a protocol capture.
-- **Apple AAP** (`vendor/aap.rs`): L2CAP PSM 0x1001 over BR/EDR, SEQPACKET,
-  unprivileged, no BlueZ DeviceID change needed for what we use. A fixed
-  handshake, then the device streams device info, every setting it has
-  (opcode 0x09, `<id> <4 bytes>`), battery per part and ear detection, and
-  keeps sending changes. Writes reuse the setting frame and are usually not
-  echoed, so the session keeps the written value until the device says
-  otherwise. A static table (`DEFS`) names the ids and their encodings;
-  ids whose encoding is not verified are exposed read-only with raw bytes,
-  unknown ids appear as `setting-xx`. See `docs/apple-aap.md`.
+- **Bose BMAP** (`crates/audiodev/src/protocol/bose_bmap.rs`, `vendor/bose.rs`):
+  RFCOMM channel 2 (8/9 probed), 4-byte header `[fblock, func, op, len]`.
+  GET/SETGET/START need no auth; SET does and is never used. Verified for the
+  QC Ultra 2 family (0x4082/0x4083); exposes full modes, ANC level, ActiveSense,
+  spatial, wind block, sidetone, multipoint, auto-pause, and 3-band EQ as both
+  typed fields and generic `Setting`s / `EqBand`s.
+- **Apple AAP** (`crates/audiodev/src/protocol/apple_aap.rs`, `vendor/aap.rs`):
+  L2CAP PSM 0x1001 over BR/EDR, SEQPACKET, unprivileged. Fixed handshake, then
+  device info, 40+ settings (including call controls 0x24 and charge limit
+  0x3B), battery per part, ear detection, and rename. See `docs/apple-aap.md`.
+- **Qualcomm GAIA v3** (`crates/audiodev/src/protocol/gaia_v3.rs`): RFCOMM
+  GAIA v3 framing (`0xFF 0x03`) for Sennheiser Momentum 4 / Accentum / MTW and
+  other QCC headsets (Core, Audio Curation / ANC, Music Processing 5-band EQ).
+- **Bluetooth DACs** (`crates/audiodev/src/protocol/bt_dac.rs`): Qudelix QX and
+  FiiO Control adapters exposing Bluetooth codec enable flags (LDAC, aptX
+  Adaptive, aptX HD, aptX, AAC, SBC), LDAC quality, 10-band EQ, gain, DAC
+  filters, charge limit, and UAC mode.
+- **Microsoft Surface Headphones** (`crates/audiodev/src/protocol/surface.rs`):
+  13-step ANC dial, modes, 5-band EQ, voice prompts, and auto-pause.
 
-Vendor-specific knobs that no other vendor shares live in
-`VendorStatus::settings` as generic `Setting`s (toggle, choice, range,
-flags, text, info) with a key; `VendorCommand::Set { key, value }` writes
-one. The tray builds a submenu per group from the list, the HUD a settings
-page, the CLI `set <device> <key> <value>`.
+Vendor-specific knobs live in `VendorStatus::settings` as generic `Setting`s
+(toggle, choice, range, flags, text, info) with a key, and multi-band EQ lives
+in `VendorStatus::eq_bands` (rendered as simple vertical sliders on a
+horizontal plane in the HUD and in Gemstone). The CLI exposes `set <device>
+<key> <value>` and `eq-band <device> <band> <db>`.
 
 ## HUD (`hud`, feature `hud`)
 

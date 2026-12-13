@@ -1,3 +1,8 @@
+[workspace]
+members = [".", "crates/audiodev", "crates/audiodev-uniffi"]
+default-members = ["."]
+resolver = "2"
+
 [package]
 name = "btaudioctl"
 version = "0.2.0"
@@ -11,6 +16,7 @@ keywords = ["bluetooth", "pipewire", "headset", "audio", "a2dp"]
 categories = ["command-line-utilities", "multimedia::audio"]
 
 [dependencies]
+audiodev = { path = "crates/audiodev" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
@@ -65,6 +71,7 @@ assets = [
   ["README.md", "usr/share/doc/btaudioctl/", "644"],
   ["ARCHITECTURE.md", "usr/share/doc/btaudioctl/", "644"],
   ["CHANGELOG.md", "usr/share/doc/btaudioctl/", "644"],
+  ["docs/protocols.md", "usr/share/doc/btaudioctl/", "644"],
   ["contrib/aptx-adaptive/README.md", "usr/share/btaudioctl/aptx-adaptive/", "644"],
   ["contrib/aptx-adaptive/install-user-plugin.sh", "usr/share/btaudioctl/aptx-adaptive/", "755"],
   ["contrib/aptx-adaptive/build-system-overlay.sh", "usr/share/btaudioctl/aptx-adaptive/", "755"],

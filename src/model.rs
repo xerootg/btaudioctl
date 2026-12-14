@@ -331,6 +331,10 @@ pub struct StreamView {
     pub state: String,
     pub linked: bool,
     pub dont_reconnect: bool,
+    /// The device node the stream is linked to, as the desktop names it
+    /// ("Digital Microphone"), and that node's PipeWire name.
+    pub peer: Option<String>,
+    pub peer_node: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -512,19 +516,24 @@ impl Snapshot {
             .nodes
             .iter()
             .filter(|n| n.is_stream())
-            .map(|n| StreamView {
-                id: n.id,
-                serial: n.serial,
-                app: n.display_name().to_string(),
-                media_name: n.media_name.clone(),
-                direction: if n.is_output_stream() {
-                    "playback"
-                } else {
-                    "capture"
-                },
-                state: n.state.clone(),
-                linked: !graph.links_of(n.id).is_empty(),
-                dont_reconnect: n.dont_reconnect,
+            .map(|n| {
+                let peer = graph.peers_of(n.id).into_iter().find(|p| !p.is_stream());
+                StreamView {
+                    id: n.id,
+                    serial: n.serial,
+                    app: n.display_name().to_string(),
+                    media_name: n.media_name.clone(),
+                    direction: if n.is_output_stream() {
+                        "playback"
+                    } else {
+                        "capture"
+                    },
+                    state: n.state.clone(),
+                    linked: !graph.links_of(n.id).is_empty(),
+                    dont_reconnect: n.dont_reconnect,
+                    peer: peer.map(|p| p.label().to_string()),
+                    peer_node: peer.map(|p| p.name.clone()),
+                }
             })
             .collect();
         Snapshot {
@@ -592,6 +601,23 @@ impl Snapshot {
             .active_streams()
             .iter()
             .any(|n| n.is_input_stream())
+    }
+
+    /// Running capture streams that record from something other than this
+    /// headset's microphone. While one runs, the headset's mic sits idle: an
+    /// app only pulls a Bluetooth headset into its call profile by recording
+    /// from it, and these apps chose another device.
+    pub fn captures_elsewhere(&self, h: &Headset) -> Vec<&StreamView> {
+        let own = h.source_name();
+        self.streams
+            .iter()
+            .filter(|s| {
+                s.direction == "capture"
+                    && s.state == "running"
+                    && s.peer_node.is_some()
+                    && s.peer_node != own
+            })
+            .collect()
     }
 
     pub fn active_streams_summary(&self) -> String {
@@ -670,12 +696,22 @@ impl Snapshot {
                             format!("  [{}]", flags.join(", "))
                         }
                     );
+                    let elsewhere = self.captures_elsewhere(h);
                     let mic = if !h.supports_hfp {
                         "device has no microphone role".to_string()
-                    } else if c.has_headset() {
-                        format!("available ({})", c.headset_codecs().join(", "))
-                    } else {
+                    } else if !c.has_headset() {
                         "MISSING (run `btaudioctl doctor`)".to_string()
+                    } else if c.active.as_ref().is_some_and(|p| p.is_headset()) {
+                        format!("active ({})", c.headset_codecs().join(", "))
+                    } else if let Some(s) = elsewhere.first() {
+                        format!(
+                            "idle ({}): {} is recording from {}, not this headset",
+                            c.headset_codecs().join(", "),
+                            s.app,
+                            s.peer.as_deref().unwrap_or("another device")
+                        )
+                    } else {
+                        format!("available ({})", c.headset_codecs().join(", "))
                     };
                     let _ = writeln!(out, "  mic:      {mic}");
                     let music = if c.has_a2dp() { "available" } else { "MISSING" };
@@ -705,7 +741,11 @@ impl Snapshot {
                     s.app,
                     s.direction,
                     s.state,
-                    if s.linked { "linked" } else { "NOT LINKED" },
+                    match (&s.peer, s.linked) {
+                        (Some(p), _) => format!("linked to {p}"),
+                        (None, true) => "linked".into(),
+                        (None, false) => "NOT LINKED".into(),
+                    },
                     s.media_name
                         .as_ref()
                         .map(|m| format!("  ({})", truncate(m, 40)))
@@ -788,6 +828,37 @@ pub(crate) mod testutil {
 
     pub fn snapshot() -> Snapshot {
         snapshot_with(headset_device(true))
+    }
+
+    /// The fixture plus a running Firefox capture stream linked to `source`.
+    pub fn snapshot_with_capture_from(source: &str) -> Snapshot {
+        let mut g = pw::parse(FIXTURE).unwrap();
+        let src = g.node_by_name(source).expect("source node").id;
+        g.nodes.push(pw::Node {
+            id: 9100,
+            serial: 9100,
+            name: "Firefox".into(),
+            app_name: Some("Firefox".into()),
+            media_name: Some("Meet - Weekly sync".into()),
+            media_class: "Stream/Input/Audio".into(),
+            state: "running".into(),
+            autoconnect: true,
+            target_object: Some(source.into()),
+            ..Default::default()
+        });
+        g.links.push(pw::Link {
+            id: 9101,
+            output_node: src,
+            input_node: 9100,
+            output_port: 0,
+            input_port: 0,
+            state: "active".into(),
+        });
+        Snapshot::build(
+            vec![headset_device(true)],
+            g,
+            host(&["sbc", "aac", "cvsd", "msbc"], None),
+        )
     }
 
     pub fn snapshot_with(device: bluez::Device) -> Snapshot {
@@ -878,5 +949,26 @@ mod tests {
         let s = snapshot().render_status();
         assert!(s.contains("Test Headset (Bose)"));
         assert!(s.contains("mic:      available"));
+        assert!(s.contains("linked to Test Headset"), "{s}");
+    }
+
+    /// A call recording from the laptop mic leaves the headset's mic idle,
+    /// and status says who took it.
+    #[test]
+    fn mic_idle_names_the_app_and_its_device() {
+        let snap = snapshot_with_capture_from(
+            "alsa_input.pci-0000_00_1f.3-platform-sof_sdw.HiFi__Mic__source",
+        );
+        let s = snap.render_status();
+        assert!(
+            s.contains("mic:      idle (CVSD, MSBC): Firefox is recording from Digital Microphone, not this headset"),
+            "{s}"
+        );
+        assert!(s.contains("linked to Digital Microphone"), "{s}");
+        assert_eq!(snap.captures_elsewhere(&snap.headsets[0]).len(), 1);
+        // Recording from the headset itself: nothing is idle.
+        let snap = snapshot_with_capture_from("bluez_input.00:11:22:33:44:55");
+        assert!(snap.captures_elsewhere(&snap.headsets[0]).is_empty());
+        assert!(snap.render_status().contains("mic:      available"));
     }
 }

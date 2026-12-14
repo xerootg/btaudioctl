@@ -102,6 +102,7 @@ pub fn run_with(snap: &Snapshot, aptx: &wp_config::AptxStack) -> Vec<Finding> {
     f.extend(check_hfp_narrowband(snap));
     f.extend(check_a2dp_missing(snap));
     f.extend(check_orphan_streams(snap));
+    f.extend(check_mic_idle(snap));
     f.extend(check_defaults(snap));
     f.extend(check_codecs(snap));
     f.extend(check_aptx_stack(snap, aptx));
@@ -453,6 +454,55 @@ fn check_orphan_streams(snap: &Snapshot) -> Vec<Finding> {
             ),
             fixes,
         });
+    }
+    out
+}
+
+/// The headset is the default input and has a microphone, but a running
+/// capture stream records from some other device. WirePlumber only switches
+/// a headset to its call profile when an app records *from it*, so the app's
+/// own device choice (its `target.object`) is what keeps the mic idle.
+fn check_mic_idle(snap: &Snapshot) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for h in snap.connected() {
+        let Some(card) = &h.card else { continue };
+        if !h.supports_hfp
+            || !h.is_default_source
+            || !card.has_headset()
+            || card.active.as_ref().is_some_and(|p| p.is_headset())
+        {
+            continue;
+        }
+        for s in snap.captures_elsewhere(h) {
+            let peer = s.peer.as_deref().unwrap_or("another device");
+            out.push(Finding {
+                check: "mic-idle",
+                severity: Severity::Warning,
+                device: Some(h.alias.clone()),
+                summary: format!(
+                    "{} is recording from {peer}, not {}{}",
+                    s.app,
+                    h.alias,
+                    s.media_name
+                        .as_ref()
+                        .map(|m| format!(" ({})", crate::model::truncate(m, 40)))
+                        .unwrap_or_default()
+                ),
+                detail: format!(
+ "{} is the default input and offers a microphone over its headset profile, but {} picked {peer} itself, so WirePlumber never switched the headset to its call profile and the mic sits idle. Choosing the headset in the app switches it (playback drops to call quality while the app records).",
+                    h.alias, s.app
+                ),
+                fixes: vec![Fix {
+                    label: format!("Pick '{}' as the microphone in {}", h.alias, s.app),
+                    action: Action::Manual {
+                        command: format!(
+                            "in {}'s audio settings choose '{}' (or the system default) as the microphone",
+                            s.app, h.alias
+                        ),
+                    },
+                }],
+            });
+        }
     }
     out
 }
@@ -888,6 +938,32 @@ mod tests {
         let f = run_with(&snap, &wp_config::AptxStack::default());
         let a = f.iter().find(|f| f.check == "a2dp-missing").unwrap();
         assert!(matches!(a.fixes[0].action, Action::ReconnectDevice { .. }));
+    }
+
+    #[test]
+    fn mic_idle_when_a_call_records_elsewhere() {
+        let laptop_mic = "alsa_input.pci-0000_00_1f.3-platform-sof_sdw.HiFi__Mic__source";
+        let snap = snapshot_with_capture_from(laptop_mic);
+        let f = run_with(&snap, &wp_config::AptxStack::default());
+        let m = f.iter().find(|f| f.check == "mic-idle").expect("mic-idle");
+        assert_eq!(m.severity, Severity::Warning);
+        assert_eq!(
+            m.summary,
+            "Firefox is recording from Digital Microphone, not Test Headset (Meet - Weekly sync)"
+        );
+        assert!(m.fixes.iter().all(|x| x.action.is_manual()));
+        // The app records from the headset: nothing to say.
+        let snap = snapshot_with_capture_from("bluez_input.00:11:22:33:44:55");
+        assert!(check_mic_idle(&snap).is_empty());
+        // Another device is the chosen default input: the user's call, not a fault.
+        let mut snap = snapshot_with_capture_from(laptop_mic);
+        snap.headsets[0].is_default_source = false;
+        assert!(check_mic_idle(&snap).is_empty());
+        // Already on the call profile: the mic is in use, whoever records.
+        let mut snap = snapshot_with_capture_from(laptop_mic);
+        let card = snap.headsets[0].card.as_mut().unwrap();
+        card.active = card.profiles.iter().find(|p| p.is_headset()).cloned();
+        assert!(check_mic_idle(&snap).is_empty());
     }
 
     #[test]

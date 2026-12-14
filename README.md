@@ -95,6 +95,7 @@ opens the menu.
 | `hfp-narrowband` | calls stuck on CVSD although mSBC/LC3-SWB are installed but excluded | same |
 | `a2dp-missing` | music profile gone after WirePlumber restarted under a connected headset | reconnect |
 | `stream-orphaned` | an app's stream points at a device node that vanished; it plays into nothing | retarget via metadata, or link port-by-port for `dont-reconnect` streams |
+| `mic-idle` | the headset is the default input, but a running call records from another device (the app picked it itself), so the headset never switched to its call profile | pick the headset as the microphone in the app |
 | `defaults` | the only connected headset is not the default device | set defaults |
 | `codec-not-installed` / `codec-disabled` | headset supports AAC/aptX/LDAC/aptX Adaptive but the plugin is missing or excluded | distro install hint / rewrite the list |
 | `autoconnect-drift` | BlueZ's `Blocked` flag disagrees with the headset's auto-connect setting (the tray keeps them in step; without it, `--fix` does) | set `Blocked` |

@@ -8,6 +8,12 @@ All notable changes to btaudioctl are recorded here. The format follows
 
 ### Added
 
+- `status` says when a headset's microphone sits idle because a running
+  call records from another device ("idle (CVSD, MSBC): Firefox is recording
+  from Digital Microphone, not this headset"), and the Streams list names the
+  device each stream is linked to. `doctor` reports the same as `mic-idle`
+  when the headset is the default input: the app's own device choice is what
+  keeps WirePlumber from switching the headset to its call profile.
 - Apple headsets (AirPods, Beats and anything else speaking the Apple
   Accessory Protocol) get vendor controls: battery per bud and case, ear
   detection state, listening modes (off / noise cancellation / transparency /

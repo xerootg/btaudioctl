@@ -62,6 +62,9 @@ pub struct Node {
     pub client_id: Option<u32>,
     pub app_name: Option<String>,
     pub media_name: Option<String>,
+    /// `node.nick`: the short device label a desktop shows ("Digital Microphone").
+    pub nick: Option<String>,
+    pub description: Option<String>,
     pub target_object: Option<String>,
     pub dont_reconnect: bool,
     pub autoconnect: bool,
@@ -91,6 +94,14 @@ impl Node {
     }
     pub fn display_name(&self) -> &str {
         self.app_name.as_deref().unwrap_or(&self.name)
+    }
+    /// What a desktop would call this node: the nick, else the description,
+    /// else the raw name.
+    pub fn label(&self) -> &str {
+        self.nick
+            .as_deref()
+            .or(self.description.as_deref())
+            .unwrap_or(&self.name)
     }
 }
 
@@ -211,6 +222,8 @@ pub fn parse(json: &str) -> Result<Graph> {
                     client_id: u(&props, "client.id").map(|x| x as u32),
                     app_name: s(&props, "application.name"),
                     media_name: s(&props, "media.name"),
+                    nick: s(&props, "node.nick"),
+                    description: s(&props, "node.description"),
                     target_object: s(&props, "target.object"),
                     dont_reconnect: b(&props, "node.dont-reconnect").unwrap_or(false),
                     autoconnect: b(&props, "node.autoconnect").unwrap_or(false),
@@ -309,6 +322,23 @@ impl Graph {
             .iter()
             .filter(|l| l.output_node == node_id || l.input_node == node_id)
             .collect()
+    }
+    /// The nodes on the far side of a node's links, each once.
+    pub fn peers_of(&self, node_id: u32) -> Vec<&Node> {
+        let mut out: Vec<&Node> = Vec::new();
+        for l in self.links_of(node_id) {
+            let other = if l.output_node == node_id {
+                l.input_node
+            } else {
+                l.output_node
+            };
+            if let Some(n) = self.nodes.iter().find(|n| n.id == other) {
+                if !out.iter().any(|p| p.id == n.id) {
+                    out.push(n);
+                }
+            }
+        }
+        out
     }
     /// Client streams in the running state: music playing, a call up, etc.
     pub fn active_streams(&self) -> Vec<&Node> {

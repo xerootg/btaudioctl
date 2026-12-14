@@ -161,7 +161,7 @@ mod tests {
 
         // Renamed Bose headset without vendor_id still resolves to Bose BMAP and connects over SPP.
         let renamed_bose = DeviceDescriptor {
-            name: "Mossy Music".into(),
+            name: "Kitchen Cans".into(),
             service_uuids: vec![
                 "00000000-deca-fade-deca-deafdecacaff".into(),
                 "00001101-0000-1000-8000-00805f9b34fb".into(),
